@@ -26,8 +26,9 @@
 // statement then runs on freed memory: the server dies with SIGSEGV or SIGBUS,
 // or the statement fails in odd ways (duckdb/duckdb#28326,
 // duckdb/ducklake#1911). GizmoSQL therefore has DuckDB bind such a statement
-// again in the transaction that executes it (DuckLakePlanGuard). Without that,
-// the first and the last test here crash the test binary or fail.
+// again in the transaction that executes it (PreparedStatementGuard). Without that,
+// the tests here crash the test binary or fail (which ones depends on the
+// DuckDB version; each test says what it needs the guard for).
 //
 // The catalog is a local DuckLake (DuckDB file metadata, local Parquet data):
 // no PostgreSQL or object storage needed, only the ducklake extension.
@@ -271,16 +272,85 @@ TEST_F(DuckLakePreparedRebindFixture, PreparedInsertAfterSchemaVersionIsEvicted)
   ASSERT_ARROW_OK(other.Update("DROP TABLE " + lake + ".main.evict_t"));
 }
 
-// A client-side prepared statement that outlives schema changes by other
-// sessions keeps working: parameters still bind, and a query with a fixed
-// select list keeps the result schema it reported when it was prepared.
-TEST_F(DuckLakePreparedRebindFixture, PreparedStatementsOutliveSchemaChanges) {
+// The same interleaving for a statement prepared with SQL (PREPARE p AS ...) and
+// run with EXECUTE p. DuckDB asks about such a statement through another hook
+// than for the client API's prepared statements. Without the guard the insert
+// runs on the freed table entry: it crashes, fails with a nonsense binder
+// error, or reports its row and writes it into the table the other session
+// just created. Each round also runs EXECUTE p as part of a multi-statement
+// batch, which GizmoSQL hands to DuckDB as text instead of preparing it.
+TEST_F(DuckLakePreparedRebindFixture, SqlPrepareExecuteAfterSchemaVersionIsEvicted) {
   ASSERT_TRUE(IsServerReady()) << "Server not ready";
   ASSERT_ARROW_OK_AND_ASSIGN(auto writer, Connect());
   ASSERT_ARROW_OK_AND_ASSIGN(auto other, Connect());
   EnsureLake(writer);
 
-  const std::string table = std::string(kLake) + ".main.outlive_t";
+  const std::string lake = kLake;
+  ASSERT_ARROW_OK(
+      writer.Update("CREATE OR REPLACE TABLE " + lake + ".main.sqlp_t (i INTEGER)"));
+
+  const int kRounds = 10;
+  for (int round = 0; round < kRounds; ++round) {
+    SCOPED_TRACE("round " + std::to_string(round));
+    const std::string scratch = lake + ".main.sqlp_scratch_" + std::to_string(round);
+
+    ASSERT_ARROW_OK(writer.Update("PREPARE sqlp AS INSERT INTO " + lake +
+                                  ".main.sqlp_t VALUES (42)"));
+    const int64_t version_at_prepare = SchemaVersion(other);
+
+    ASSERT_ARROW_OK(writer.Update("BEGIN TRANSACTION"));
+    ASSERT_ARROW_OK_AND_ASSIGN(
+        auto snapshot, writer.Query("FROM ducklake_current_snapshot('" + lake + "')"));
+    ASSERT_EQ(snapshot->num_rows(), 1);
+
+    ASSERT_ARROW_OK(other.Update("CREATE TABLE " + scratch + " (i INTEGER, s VARCHAR)"));
+    ASSERT_ARROW_OK_AND_ASSIGN(auto scratch_rows,
+                               other.Int("SELECT count(*) FROM " + scratch));
+    ASSERT_EQ(scratch_rows, 0);
+    ASSERT_EQ(SchemaVersion(other), version_at_prepare + 1);
+
+    ASSERT_ARROW_OK_AND_ASSIGN(
+        auto inserted, writer.client->ExecuteUpdate(writer.options, "EXECUTE sqlp"));
+    ASSERT_EQ(inserted, 1);
+    ASSERT_ARROW_OK(writer.Update("COMMIT"));
+
+    // The row went where the statement said, not into the table whose entry
+    // took the freed one's place.
+    ASSERT_ARROW_OK_AND_ASSIGN(
+        auto in_target, other.Int("SELECT count(*) FROM " + lake + ".main.sqlp_t"));
+    ASSERT_EQ(in_target, 2 * round + 1);
+    ASSERT_ARROW_OK_AND_ASSIGN(auto in_scratch,
+                               other.Int("SELECT count(*) FROM " + scratch));
+    ASSERT_EQ(in_scratch, 0);
+
+    // In a batch (autocommit: a batch inside an explicit transaction is a
+    // different matter on DuckDB 2.x).
+    ASSERT_ARROW_OK(writer.Update("EXECUTE sqlp; SELECT 1"));
+    ASSERT_ARROW_OK_AND_ASSIGN(
+        auto after_batch, other.Int("SELECT count(*) FROM " + lake + ".main.sqlp_t"));
+    ASSERT_EQ(after_batch, 2 * round + 2);
+    ASSERT_ARROW_OK(writer.Update("DEALLOCATE sqlp"));
+    ASSERT_ARROW_OK(other.Update("DROP TABLE " + scratch));
+  }
+  ASSERT_ARROW_OK(other.Update("DROP TABLE " + lake + ".main.sqlp_t"));
+}
+
+// No schema change at all: client-side prepared statements with parameters are
+// kept while another session commits data and expires old snapshots. Expiring
+// a snapshot drops the cached schema of its schema version, which is the
+// current one here, so the version DuckDB compares never changes while the
+// entries the prepared plans point to are freed (DuckDB 2.0's DuckLake).
+// Also checks what a kept statement owes its client: parameters still bind,
+// and a query with a fixed select list keeps the result schema it reported
+// when it was prepared.
+TEST_F(DuckLakePreparedRebindFixture, PreparedStatementsOutliveSnapshotExpiry) {
+  ASSERT_TRUE(IsServerReady()) << "Server not ready";
+  ASSERT_ARROW_OK_AND_ASSIGN(auto writer, Connect());
+  ASSERT_ARROW_OK_AND_ASSIGN(auto other, Connect());
+  EnsureLake(writer);
+
+  const std::string lake = kLake;
+  const std::string table = lake + ".main.expire_t";
   ASSERT_ARROW_OK(
       writer.Update("CREATE OR REPLACE TABLE " + table + " (id INTEGER, name VARCHAR)"));
 
@@ -298,15 +368,21 @@ TEST_F(DuckLakePreparedRebindFixture, PreparedStatementsOutliveSchemaChanges) {
   auto params_schema = arrow::schema(
       {arrow::field("id", arrow::int32()), arrow::field("name", arrow::utf8())});
   auto id_schema = arrow::schema({arrow::field("id", arrow::int32())});
+  const int64_t schema_version = SchemaVersion(other);
 
-  const int kRounds = 8;
+  const int kRounds = 12;
   for (int round = 0; round < kRounds; ++round) {
     SCOPED_TRACE("round " + std::to_string(round));
-    // Another session changes the schema of this table and of the catalog.
-    ASSERT_ARROW_OK(other.Update("ALTER TABLE " + table + " ADD COLUMN extra_" +
-                                 std::to_string(round) + " BIGINT"));
-    ASSERT_ARROW_OK(other.Update("CREATE OR REPLACE TABLE " + std::string(kLake) +
-                                 ".main.outlive_scratch (i INTEGER)"));
+    // Another session: a data commit, then expire every older snapshot, then
+    // read (which loads the schema again, into the memory just freed).
+    ASSERT_ARROW_OK(other.Update("INSERT INTO " + table + " VALUES (" +
+                                 std::to_string(1000 + round) + ", 'other')"));
+    ASSERT_ARROW_OK(other.Update("CALL ducklake_expire_snapshots('" + lake +
+                                 "', older_than => now())"));
+    ASSERT_ARROW_OK_AND_ASSIGN(auto seen, other.Int("SELECT count(*) FROM " + table));
+    ASSERT_EQ(seen, 2 * round + 1);
+    // The forcing step is what it claims to be: no schema change happened.
+    ASSERT_EQ(SchemaVersion(other), schema_version);
 
     arrow::Int32Builder ids;
     arrow::StringBuilder names;
@@ -334,12 +410,10 @@ TEST_F(DuckLakePreparedRebindFixture, PreparedStatementsOutliveSchemaChanges) {
   }
 
   ASSERT_ARROW_OK_AND_ASSIGN(auto rows, other.Int("SELECT count(*) FROM " + table));
-  ASSERT_EQ(rows, kRounds);
+  ASSERT_EQ(rows, 2 * kRounds);
   ASSERT_ARROW_OK(insert->Close(writer.options));
   ASSERT_ARROW_OK(select->Close(writer.options));
   ASSERT_ARROW_OK(other.Update("DROP TABLE " + table));
-  ASSERT_ARROW_OK(
-      other.Update("DROP TABLE " + std::string(kLake) + ".main.outlive_scratch"));
 }
 
 // A statement prepared and executed inside one explicit transaction keeps the
@@ -391,9 +465,9 @@ TEST_F(DuckLakePreparedRebindFixture, StatementPreparedInOpenTransactionKeepsIts
 }
 
 // A re-bind resolves unqualified names against the session's current catalog,
-// but the statement's access was checked against the catalog it resolved to
-// when it was prepared. A statement that would now reach another catalog is
-// refused instead of being run there.
+// which may not be the one the statement was prepared under. A statement on a
+// DuckLake catalog that would now reach another catalog is refused instead of
+// being run there, whoever asked for the re-bind.
 TEST_F(DuckLakePreparedRebindFixture, RebindIsRefusedWhenItWouldReachAnotherCatalog) {
   ASSERT_TRUE(IsServerReady()) << "Server not ready";
   ASSERT_ARROW_OK_AND_ASSIGN(auto writer, Connect());
@@ -435,14 +509,89 @@ TEST_F(DuckLakePreparedRebindFixture, RebindIsRefusedWhenItWouldReachAnotherCata
   ASSERT_ARROW_OK_AND_ASSIGN(auto inserted_again,
                              prepared->ExecuteUpdate(writer.options));
   ASSERT_EQ(inserted_again, 1);
+
+  // The same when DuckDB binds the statement again of its own accord, here
+  // because another session changed the schema of the catalog it was prepared
+  // for.
+  ASSERT_ARROW_OK(other.Update("CREATE OR REPLACE TABLE " + lake +
+                               ".main.switch_marker (i INTEGER)"));
+  ASSERT_ARROW_OK(writer.Update("USE rebind_other"));
+  auto refused_again = prepared->ExecuteUpdate(writer.options);
+  ASSERT_FALSE(refused_again.ok());
+  EXPECT_NE(refused_again.status().ToString().find(
+                "now resolves to catalog \"rebind_other\", which it did not use when it "
+                "was prepared"),
+            std::string::npos)
+      << refused_again.status().ToString();
+  ASSERT_ARROW_OK_AND_ASSIGN(
+      auto still_none, other.Int("SELECT count(*) FROM rebind_other.main.switch_t"));
+  EXPECT_EQ(still_none, 0);
+  ASSERT_ARROW_OK(writer.Update("USE " + lake));
+  ASSERT_ARROW_OK_AND_ASSIGN(auto inserted_third,
+                             prepared->ExecuteUpdate(writer.options));
+  ASSERT_EQ(inserted_third, 1);
   ASSERT_ARROW_OK(prepared->Close(writer.options));
+  ASSERT_ARROW_OK(other.Update("DROP TABLE " + lake + ".main.switch_marker"));
 
   ASSERT_ARROW_OK_AND_ASSIGN(
       auto in_lake, other.Int("SELECT count(*) FROM " + lake + ".main.switch_t"));
-  EXPECT_EQ(in_lake, 2);
+  EXPECT_EQ(in_lake, 3);
   ASSERT_ARROW_OK(other.Update("DROP TABLE " + lake + ".main.switch_t"));
   ASSERT_ARROW_OK(other.Update("DROP TABLE rebind_other.main.switch_t"));
 }
+// The same refusal when the kept statement is an EXECUTE of a statement prepared
+// with SQL. Re-binding it asks about the inner statement too (here DuckDB wants
+// to re-bind that one by itself, because the argument's type differs from the
+// parameter's), and the outer statement's check must survive that.
+TEST_F(DuckLakePreparedRebindFixture, RefusalSurvivesANestedExecute) {
+  ASSERT_TRUE(IsServerReady()) << "Server not ready";
+  ASSERT_ARROW_OK_AND_ASSIGN(auto writer, Connect());
+  ASSERT_ARROW_OK_AND_ASSIGN(auto other, Connect());
+  EnsureLake(writer);
+
+  const std::string lake = kLake;
+  for (const std::string& sql : {
+           std::string("ATTACH IF NOT EXISTS ':memory:' AS rebind_other"),
+           "CREATE OR REPLACE TABLE " + lake + ".main.nested_t (i INTEGER)",
+           std::string("CREATE OR REPLACE TABLE rebind_other.main.nested_t (i INTEGER)"),
+           "USE " + lake,
+           std::string("PREPARE nested_p AS INSERT INTO nested_t VALUES ($1)"),
+       }) {
+    ASSERT_ARROW_OK(writer.Update(sql));
+  }
+  ASSERT_ARROW_OK_AND_ASSIGN(
+      auto prepared,
+      writer.client->Prepare(writer.options, "EXECUTE nested_p(CAST(7 AS BIGINT))"));
+
+  ASSERT_ARROW_OK_AND_ASSIGN(auto inserted, prepared->ExecuteUpdate(writer.options));
+  ASSERT_EQ(inserted, 1);
+
+  ASSERT_ARROW_OK(writer.Update("USE rebind_other"));
+  auto refused = prepared->ExecuteUpdate(writer.options);
+  ASSERT_FALSE(refused.ok());
+  EXPECT_NE(refused.status().ToString().find(
+                "now resolves to catalog \"rebind_other\", which it did not use when it "
+                "was prepared"),
+            std::string::npos)
+      << refused.status().ToString();
+  ASSERT_ARROW_OK_AND_ASSIGN(
+      auto in_other, other.Int("SELECT count(*) FROM rebind_other.main.nested_t"));
+  EXPECT_EQ(in_other, 0);
+
+  ASSERT_ARROW_OK(writer.Update("USE " + lake));
+  ASSERT_ARROW_OK_AND_ASSIGN(auto inserted_again,
+                             prepared->ExecuteUpdate(writer.options));
+  ASSERT_EQ(inserted_again, 1);
+  ASSERT_ARROW_OK(prepared->Close(writer.options));
+  ASSERT_ARROW_OK(writer.Update("DEALLOCATE nested_p"));
+
+  ASSERT_ARROW_OK_AND_ASSIGN(
+      auto in_lake, other.Int("SELECT count(*) FROM " + lake + ".main.nested_t"));
+  EXPECT_EQ(in_lake, 2);
+  ASSERT_ARROW_OK(other.Update("DROP TABLE " + lake + ".main.nested_t"));
+  ASSERT_ARROW_OK(other.Update("DROP TABLE rebind_other.main.nested_t"));
+}
+
 // The shape that crashed in production: several sessions, each in autocommit,
 // creating, altering, loading and dropping their own tables in one DuckLake
 // catalog. Every statement is prepared and then executed in a later

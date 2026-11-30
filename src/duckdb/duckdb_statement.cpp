@@ -975,7 +975,50 @@ class DirectExecutionAccessGuard : public duckdb::ClientContextState {
   bool is_internal_;
 };
 
+// The prepared statement the current thread is executing, for
+// CheckReboundStatementAccess: what to log a refusal under, and where to leave
+// the refusal for DuckDBStatement::ExecuteImpl. DuckDB binds on the thread that
+// calls it, so the check runs on the thread that set this.
+struct RunningPreparedStatement {
+  const std::string& handle;
+  const std::string& logged_sql;
+  const std::string& flight_method;
+  bool is_internal;
+  arrow::Status refused;
+};
+
+thread_local RunningPreparedStatement* running_prepared_statement = nullptr;
+
+class RunningPreparedStatementScope {
+ public:
+  explicit RunningPreparedStatementScope(RunningPreparedStatement& running)
+      : previous_(running_prepared_statement) {
+    running_prepared_statement = &running;
+  }
+  ~RunningPreparedStatementScope() { running_prepared_statement = previous_; }
+  RunningPreparedStatementScope(const RunningPreparedStatementScope&) = delete;
+  RunningPreparedStatementScope& operator=(const RunningPreparedStatementScope&) = delete;
+
+ private:
+  RunningPreparedStatement* previous_;
+};
+
 }  // namespace
+
+void CheckReboundStatementAccess(const std::shared_ptr<ClientSession>& session,
+                                 duckdb::StatementProperties properties) {
+  static const std::string kNoHandle;
+  static const std::string kNoSql;
+  static const std::string kRebind = "Rebind";
+  auto* running = running_prepared_statement;
+  auto status = CheckStatementAccess(
+      session, std::move(properties), running ? running->handle : kNoHandle,
+      running ? running->logged_sql : kNoSql, running ? running->flight_method : kRebind,
+      running ? running->is_internal : false);
+  if (status.ok()) return;
+  if (running) running->refused = status;
+  throw duckdb::PermissionException(status.message());
+}
 
 arrow::Result<std::shared_ptr<DuckDBStatement>> DuckDBStatement::Create(
     const std::shared_ptr<ClientSession>& client_session, const std::string& handle,
@@ -2886,7 +2929,15 @@ arrow::Result<int> DuckDBStatement::ExecuteImpl() {
                 {"flight_method", flight_method_});
           }
 
-          query_result_ = compat::StatementResult::Execute(*stmt_, bind_parameters);
+          // If DuckDB binds the statement again before running it, the result
+          // is held to the session's access rules like a newly prepared one
+          // (CheckReboundStatementAccess, called by PreparedStatementGuard).
+          RunningPreparedStatement running{statement_id_, logged_sql_, flight_method_,
+                                           is_internal_, arrow::Status::OK()};
+          {
+            RunningPreparedStatementScope running_scope(running);
+            query_result_ = compat::StatementResult::Execute(*stmt_, bind_parameters);
+          }
 
           session->SetActiveSqlHandle("");
 
@@ -2897,6 +2948,10 @@ arrow::Result<int> DuckDBStatement::ExecuteImpl() {
                   {"kind", "sql"}, {"status", "failure"},
                   {"statement_id", statement_id_}, {"error", query_result_->GetError()},
                   {"sql", logged_sql_}, {"query_timeout", std::to_string(query_timeout)});
+            }
+            // Refused as re-bound: the status a fresh prepare would return.
+            if (!running.refused.ok()) {
+              return running.refused;
             }
             if (auto refusal = SensitivePathRefusal(query_result_->GetError())) {
               return *refusal;

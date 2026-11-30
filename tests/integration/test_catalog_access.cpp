@@ -1551,6 +1551,168 @@ TEST_F(CatalogAccessServerFixture, ScopedTokenCannotEnumerateOtherCatalogs) {
 }
 
 // ============================================================================
+// A prepared statement that DuckDB binds again before running it (after a
+// schema change, a catalog switch, a parameter of another type) is held to the
+// session's access rules like a newly prepared one.
+// ============================================================================
+
+TEST_F(CatalogAccessServerFixture, ReboundStatementIsHeldToSystemCatalogRule) {
+  ASSERT_TRUE(IsServerReady()) << "Server not ready";
+  ASSERT_ARROW_OK_AND_ASSIGN(auto location,
+                             arrow::flight::Location::ForGrpcTcp("localhost", GetPort()));
+  ASSERT_ARROW_OK_AND_ASSIGN(auto flight_client,
+                             arrow::flight::FlightClient::Connect(
+                                 location, arrow::flight::FlightClientOptions{}));
+  arrow::flight::FlightCallOptions call_options;
+  ASSERT_ARROW_OK_AND_ASSIGN(auto bearer, flight_client->AuthenticateBasicToken(
+                                              {}, GetUsername(), GetPassword()));
+  call_options.headers.push_back(bearer);
+  FlightSqlClient client(std::move(flight_client));
+
+  ASSERT_ARROW_OK(ExecuteAndConsume(client, call_options, "USE " + kDefaultCatalog));
+  ASSERT_ARROW_OK_AND_ASSIGN(
+      auto prepared,
+      client.Prepare(call_options, "CREATE TABLE rebound_probe (i INTEGER)"));
+  // A schema change in the catalog it was prepared for makes DuckDB bind it again.
+  ASSERT_ARROW_OK(ExecuteAndConsume(
+      client, call_options, "CREATE OR REPLACE TABLE rebound_marker (i INTEGER)"));
+  ASSERT_ARROW_OK(ExecuteAndConsume(client, call_options,
+                                    std::string("USE ") + gizmosql::kSystemCatalogName));
+
+  auto result = prepared->ExecuteUpdate(call_options);
+  ASSERT_FALSE(result.ok());
+  // The error a newly prepared statement gets.
+  auto fresh = client.Execute(call_options, "CREATE TABLE rebound_probe (i INTEGER)");
+  ASSERT_FALSE(fresh.ok());
+  EXPECT_NE(fresh.status().ToString().find("is read-only"), std::string::npos)
+      << fresh.status().ToString();
+  EXPECT_NE(result.status().ToString().find("is read-only"), std::string::npos)
+      << result.status().ToString();
+  EXPECT_EQ(result.status().code(), fresh.status().code());
+
+  EXPECT_EQ(AdminCountRows(GetPort(), GetUsername(), GetPassword(),
+                           "duckdb_tables() WHERE table_name = 'rebound_probe'"),
+            0);
+
+  // Positive twin: bound again where the session may write, the same statement runs.
+  ASSERT_ARROW_OK(ExecuteAndConsume(client, call_options, "USE " + kDefaultCatalog));
+  ASSERT_ARROW_OK(prepared->ExecuteUpdate(call_options).status());
+  EXPECT_EQ(AdminCountRows(GetPort(), GetUsername(), GetPassword(),
+                           "duckdb_tables() WHERE table_name = 'rebound_probe' AND "
+                           "database_name = '" +
+                               kDefaultCatalog + "'"),
+            1);
+  ASSERT_ARROW_OK(prepared->Close(call_options));
+  ASSERT_ARROW_OK(ExecuteAndConsume(client, call_options, "DROP TABLE rebound_probe"));
+  ASSERT_ARROW_OK(ExecuteAndConsume(client, call_options, "DROP TABLE rebound_marker"));
+}
+
+#if GIZMOSQL_DUCKDB_MAJOR_VERSION < 2
+// DuckDB 1.x only: 2.x counts a temporary table as a write, so a readonly
+// session cannot get as far as the statement prepared here.
+TEST_F(CatalogAccessServerFixture, ReboundStatementIsHeldToSessionRole) {
+  ASSERT_TRUE(IsServerReady()) << "Server not ready";
+  AdminExecute(GetPort(), GetUsername(), GetPassword(),
+               "CREATE OR REPLACE TABLE rebound_role (i INTEGER)");
+
+  std::string token = CreateTestJWT("rebound_readonly_user", "readonly");
+  auto call_options = GetCallOptionsWithToken(token);
+  ASSERT_ARROW_OK_AND_ASSIGN(auto client, CreateClientWithToken(token));
+
+  // What a newly prepared statement gets.
+  auto fresh = client->Execute(call_options, "INSERT INTO rebound_role VALUES (1)");
+  ASSERT_FALSE(fresh.ok());
+  ASSERT_NE(fresh.status().ToString().find("has a readonly session"), std::string::npos)
+      << fresh.status().ToString();
+
+  ASSERT_ARROW_OK(ExecuteAndConsume(*client, call_options, "USE " + kDefaultCatalog));
+  ASSERT_ARROW_OK(ExecuteAndConsume(*client, call_options,
+                                    "CREATE TEMP TABLE rebound_role (i INTEGER)"));
+  ASSERT_ARROW_OK_AND_ASSIGN(
+      auto prepared,
+      client->Prepare(call_options, "INSERT INTO rebound_role VALUES (?)"));
+  ASSERT_ARROW_OK(
+      ExecuteAndConsume(*client, call_options, "DROP TABLE temp.main.rebound_role"));
+
+  // A BIGINT for the INTEGER parameter makes DuckDB bind the statement again.
+  arrow::Int64Builder builder;
+  ASSERT_ARROW_OK(builder.Append(666));
+  std::shared_ptr<arrow::Array> values;
+  ASSERT_ARROW_OK(builder.Finish(&values));
+  ASSERT_ARROW_OK(prepared->SetParameters(arrow::RecordBatch::Make(
+      arrow::schema({arrow::field("i", arrow::int64())}), 1, {values})));
+  auto result = prepared->ExecuteUpdate(call_options);
+  ASSERT_FALSE(result.ok());
+  EXPECT_NE(result.status().ToString().find("has a readonly session"), std::string::npos)
+      << result.status().ToString();
+  EXPECT_EQ(AdminCountRows(GetPort(), GetUsername(), GetPassword(), "rebound_role"), 0);
+}
+#endif  // GIZMOSQL_DUCKDB_MAJOR_VERSION < 2
+
+TEST_F(CatalogAccessServerFixture, ReboundStatementIsHeldToCatalogAccessRules) {
+  SKIP_WITHOUT_LICENSE();  // Token-based catalog permissions require enterprise license
+  ASSERT_TRUE(IsServerReady()) << "Server not ready";
+  for (const std::string sql :
+       {std::string("ATTACH IF NOT EXISTS ':memory:' AS rebound_other"),
+        std::string(
+            "CREATE OR REPLACE TABLE rebound_other.main.rebound_scoped (i INTEGER)"),
+        "CREATE OR REPLACE TABLE " + kDefaultCatalog +
+            ".main.rebound_scoped (i INTEGER)"}) {
+    AdminExecute(GetPort(), GetUsername(), GetPassword(), sql);
+  }
+
+  std::string catalog_access = R"([
+    {"catalog": ")" + kDefaultCatalog +
+                               R"(", "access": "write"},
+    {"catalog": "rebound_other", "access": "read"},
+    {"catalog": "*", "access": "read"}
+  ])";
+  std::string token = CreateTestJWT("rebound_scoped_user", "user", catalog_access);
+  auto call_options = GetCallOptionsWithToken(token);
+  ASSERT_ARROW_OK_AND_ASSIGN(auto client, CreateClientWithToken(token));
+
+  // What a newly prepared statement gets.
+  auto fresh = client->Execute(
+      call_options, "INSERT INTO rebound_other.main.rebound_scoped VALUES (1)");
+  ASSERT_FALSE(fresh.ok());
+  ASSERT_NE(fresh.status().ToString().find("You do not have write access to catalog"),
+            std::string::npos)
+      << fresh.status().ToString();
+
+  ASSERT_ARROW_OK(ExecuteAndConsume(*client, call_options, "USE " + kDefaultCatalog));
+  ASSERT_ARROW_OK_AND_ASSIGN(
+      auto prepared,
+      client->Prepare(call_options, "INSERT INTO rebound_scoped VALUES (1)"));
+  ASSERT_ARROW_OK_AND_ASSIGN(auto inserted, prepared->ExecuteUpdate(call_options));
+  EXPECT_EQ(inserted, 1);
+
+  // A schema change in the catalog it was prepared for makes DuckDB bind it again.
+  ASSERT_ARROW_OK(
+      ExecuteAndConsume(*client, call_options,
+                        "CREATE OR REPLACE TABLE rebound_scoped_marker (i INTEGER)"));
+  ASSERT_ARROW_OK(ExecuteAndConsume(*client, call_options, "USE rebound_other"));
+  auto result = prepared->ExecuteUpdate(call_options);
+  ASSERT_FALSE(result.ok());
+  EXPECT_NE(result.status().ToString().find("You do not have write access to catalog"),
+            std::string::npos)
+      << result.status().ToString();
+  ASSERT_ARROW_OK(prepared->Close(call_options));
+
+  EXPECT_EQ(AdminCountRows(GetPort(), GetUsername(), GetPassword(),
+                           "rebound_other.main.rebound_scoped"),
+            0);
+  EXPECT_EQ(AdminCountRows(GetPort(), GetUsername(), GetPassword(),
+                           kDefaultCatalog + ".main.rebound_scoped"),
+            1);
+  for (const std::string sql :
+       {"DROP TABLE " + kDefaultCatalog + ".main.rebound_scoped",
+        "DROP TABLE " + kDefaultCatalog + ".main.rebound_scoped_marker",
+        std::string("DETACH rebound_other")}) {
+    AdminExecute(GetPort(), GetUsername(), GetPassword(), sql);
+  }
+}
+
+// ============================================================================
 // Remote storage: a catalog-scoped session reaches object storage only under the
 // data path of a catalog its token grants access to. The file system enforces it,
 // so it does not matter which SQL names the path.

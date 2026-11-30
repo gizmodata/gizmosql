@@ -48,6 +48,14 @@ namespace gizmosql::ddb {
 bool CatalogExistsOnConnection(duckdb::Connection& connection,
                                const std::string& catalog_name);
 
+/// Applies the access rules of a newly prepared statement (the ones
+/// DuckDBStatement::Create applies) to `properties`, the properties of a
+/// prepared statement DuckDB has bound again before running it. Throws
+/// duckdb::PermissionException when the session may not run it; the execution
+/// in progress then fails with the status a fresh prepare would have returned.
+void CheckReboundStatementAccess(const std::shared_ptr<ClientSession>& session,
+                                 duckdb::StatementProperties properties);
+
 #ifdef GIZMOSQL_ENTERPRISE
 class StatementInstrumentation;
 class ExecutionInstrumentation;

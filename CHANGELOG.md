@@ -17,6 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   published. The v1.42.4 edge `-adbc` images were published from a temporary
   branch ahead of this change.
 
+### Security
+- **A prepared statement that is bound again is checked like a newly prepared
+  one.** DuckDB binds a prepared statement again before running it in some
+  situations (after a schema change in a catalog it uses, after a catalog
+  switch, when a parameter arrives with another type). The statement as bound
+  again is now checked against the session's access rules, the same rules and
+  the same error as for a newly prepared statement, on every channel.
+
 ### Fixed
 - **A statement on a DuckLake catalog no longer crashes the server when another
   session changes that catalog between the statement's prepare and its
@@ -35,22 +43,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     135, nothing in the log) within seconds.
   - **Stable channel (DuckDB 1.5.6):** seen when a statement prepared earlier
     ran inside an explicit transaction that began before the other session's
-    schema change: the server crashed, or an `INSERT` reported its row and the
-    following `COMMIT` failed with *"cannot commit - no transaction is active"*.
+    schema change, and after another session expired snapshots: the statement
+    failed with an error that made no sense (*"Column "id" does not exist"*),
+    an `INSERT` reported its row and the following `COMMIT` failed with
+    *"cannot commit - no transaction is active"*, a row prepared with SQL
+    `PREPARE` landed in another table, or the server crashed.
 
   GizmoSQL now has DuckDB bind such a statement again inside the transaction that
-  runs it, so it never uses a plan from an earlier transaction. That costs the
-  bind and plan step once more per execution (no parsing, and no additional
-  query to the DuckLake metadata catalog); executing a prepared statement inside
-  the transaction it was prepared in, and every statement that touches no
-  DuckLake catalog, is unchanged. Two things follow for a prepared statement on
-  a DuckLake catalog that is kept and run in later transactions: unqualified
-  table names are resolved when it runs, and if they would now resolve to a
-  different catalog than when it was prepared (after `USE other_catalog`), the
-  statement is refused with *"This prepared statement now resolves to catalog
-  ... Prepare the statement again."* instead of running against a catalog its
-  access was never checked for
-  ([DuckLake troubleshooting](docs/ducklake.md#troubleshooting)).
+  runs it, so it never uses a plan from an earlier transaction. This covers
+  statements prepared through Flight SQL and statements prepared with SQL
+  (`PREPARE` / `EXECUTE`), on every channel.
+
+  What it costs: the bind and plan step runs once more per execution, without
+  parsing and without an additional query to the DuckLake metadata catalog.
+  For a small statement that is a fraction of a millisecond (a one-row prepared
+  `INSERT`: about 0.3 ms of 7.5 ms; a prepared point `SELECT`: not measurable).
+  It grows with the size of the statement text: a single `INSERT ... VALUES`
+  with 100 rows took 0.7 ms longer (8.7 to 9.4 ms), with 2,000 rows 12 ms
+  (54 to 66 ms) and with 20,000 rows 135 ms (562 to 697 ms), about 20 to 25%
+  for large multi-row statements (macOS arm64, local DuckLake). Statements that
+  are prepared and run inside one explicit transaction (`BEGIN` ... `COMMIT`)
+  are not bound again and cost what they did (the 20,000-row statement: 555 and
+  559 ms), and neither are statements that touch no DuckLake catalog.
+
+  Two things follow for a prepared statement on a DuckLake catalog that is kept
+  and run in later transactions: unqualified table names are resolved when it
+  runs, and if they would now resolve to a different catalog than when it was
+  prepared (after `USE other_catalog`), the statement is refused with *"This
+  prepared statement now resolves to catalog ... Prepare the statement
+  again."* ([DuckLake troubleshooting](docs/ducklake.md#troubleshooting)).
 
 ## [1.42.4] - 2026-11-25
 

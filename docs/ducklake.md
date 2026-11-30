@@ -414,6 +414,12 @@ Binder Error: This prepared statement now resolves to catalog "other_catalog", w
 Prepare the statement again, or qualify its table names
 (`my_ducklake.main.my_table`).
 
+Binding again costs a fraction of a millisecond for a small statement. For one
+large `INSERT ... VALUES` statement with thousands of rows it is noticeable
+(about 20 to 25% in our measurements), because the whole value list is bound
+twice. Send such a statement inside `BEGIN` ... `COMMIT`, where it is bound once,
+or load the rows with bulk ingestion.
+
 ## Additional Resources
 
 - [DuckLake Official Documentation](https://ducklake.select/docs/stable/) - Comprehensive guide to DuckLake features, storage options, and configuration
