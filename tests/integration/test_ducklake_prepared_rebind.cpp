@@ -57,6 +57,21 @@ namespace fs = std::filesystem;
 
 const char* const kLake = "rebind_lake";
 
+// True when built with ThreadSanitizer (GCC and Clang spellings).
+constexpr bool UnderThreadSanitizer() {
+#if defined(__SANITIZE_THREAD__)
+  return true;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+  return true;
+#else
+  return false;
+#endif
+#else
+  return false;
+#endif
+}
+
 // Relative to the working directory, like the other DuckLake tests' data.
 fs::path LakeDir() { return fs::path("data") / "ducklake_prepared_rebind_test"; }
 
@@ -102,6 +117,20 @@ class DuckLakePreparedRebindFixture
   }
 
   static void TearDownTestSuite() {
+    // Detach the test catalogs while the server is still up, so the server's
+    // database closes with nothing of theirs left in it (on Windows the next
+    // fixture cannot open the shared instrumentation database otherwise).
+    if (lake_attached_) {
+      auto session = Connect();
+      EXPECT_TRUE(session.ok()) << session.status().ToString();
+      if (session.ok()) {
+        auto detached = session->Update(std::string("DETACH ") + kLake);
+        EXPECT_TRUE(detached.ok()) << detached.ToString();
+        detached = session->Update("DETACH DATABASE IF EXISTS rebind_other");
+        EXPECT_TRUE(detached.ok()) << detached.ToString();
+      }
+      lake_attached_ = false;
+    }
     gizmosql::testing::ServerTestFixture<
         DuckLakePreparedRebindFixture>::TearDownTestSuite();
     std::error_code ec;
@@ -109,15 +138,23 @@ class DuckLakePreparedRebindFixture
   }
 
  protected:
-  arrow::Result<Session> Connect() {
+  void SetUp() override {
+    if (UnderThreadSanitizer()) {
+      GTEST_SKIP() << "the DuckLake extension is a prebuilt, uninstrumented binary: "
+                      "ThreadSanitizer reports false races in it";
+    }
+  }
+
+  static arrow::Result<Session> Connect() {
+    const auto config = GetConfig();
     ARROW_ASSIGN_OR_RAISE(auto location,
-                          arrow::flight::Location::ForGrpcTcp("localhost", GetPort()));
+                          arrow::flight::Location::ForGrpcTcp("localhost", config.port));
     ARROW_ASSIGN_OR_RAISE(auto client,
                           arrow::flight::FlightClient::Connect(
                               location, arrow::flight::FlightClientOptions{}));
     Session session;
-    ARROW_ASSIGN_OR_RAISE(
-        auto bearer, client->AuthenticateBasicToken({}, GetUsername(), GetPassword()));
+    ARROW_ASSIGN_OR_RAISE(auto bearer, client->AuthenticateBasicToken({}, config.username,
+                                                                      config.password));
     session.options.headers.push_back(bearer);
     session.client = std::make_unique<FlightSqlClient>(std::move(client));
     return session;
@@ -125,9 +162,8 @@ class DuckLakePreparedRebindFixture
 
   // Attaches a fresh local DuckLake once per test suite; later calls are no-ops.
   void EnsureLake(Session& session) {
-    static std::once_flag once;
-    static arrow::Status status;
-    std::call_once(once, [&] {
+    if (!lake_attached_) {
+      arrow::Status status;
       std::error_code ec;
       fs::remove_all(LakeDir(), ec);
       fs::create_directories(LakeDir() / "data", ec);
@@ -144,10 +180,10 @@ class DuckLakePreparedRebindFixture
                    ".set_option('data_inlining_row_limit', '0')",
            }) {
         status = session.Update(sql);
-        if (!status.ok()) return;
+        ASSERT_ARROW_OK(status);
       }
-    });
-    ASSERT_ARROW_OK(status);
+      lake_attached_ = true;
+    }
   }
 
   // The schema version of the catalog's newest snapshot.
@@ -157,6 +193,9 @@ class DuckLakePreparedRebindFixture
     EXPECT_TRUE(version.ok()) << version.status().ToString();
     return version.ok() ? *version : -1;
   }
+
+ private:
+  static inline bool lake_attached_ = false;
 };
 
 }  // namespace
@@ -408,6 +447,13 @@ TEST_F(DuckLakePreparedRebindFixture, RebindIsRefusedWhenItWouldReachAnotherCata
 // creating, altering, loading and dropping their own tables in one DuckLake
 // catalog. Every statement is prepared and then executed in a later
 // transaction, so each one races the other sessions' schema commits.
+//
+// Not on the LTS channel: the DuckLake build for DuckDB 1.4 keeps every schema
+// version loaded for as long as the catalog is attached, so this race does not
+// exist there, and it keeps a transaction whose commit hit a conflict (with its
+// metadata connection) alive in the catalog's transaction manager, which this
+// test would provoke for nothing.
+#if !GIZMOSQL_DUCKDB_CHANNEL_LTS
 TEST_F(DuckLakePreparedRebindFixture, ConcurrentWritesAndSchemaChanges) {
   ASSERT_TRUE(IsServerReady()) << "Server not ready";
   ASSERT_ARROW_OK_AND_ASSIGN(auto setup, Connect());
@@ -497,3 +543,4 @@ TEST_F(DuckLakePreparedRebindFixture, ConcurrentWritesAndSchemaChanges) {
           kLake + "' AND table_name LIKE 'stage_%'"));
   ASSERT_EQ(leftovers, 0);
 }
+#endif  // !GIZMOSQL_DUCKDB_CHANNEL_LTS
