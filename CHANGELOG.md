@@ -17,6 +17,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   published. The v1.42.4 edge `-adbc` images were published from a temporary
   branch ahead of this change.
 
+### Fixed
+- **A statement on a DuckLake catalog no longer crashes the server when another
+  session changes that catalog between the statement's prepare and its
+  execution.** GizmoSQL prepares every statement in one transaction and runs it
+  in the next. DuckLake keeps the catalog objects a prepared plan points to
+  alive only while the transaction that bound it is open, and drops them when
+  any session commits a schema change (`CREATE TABLE`, `DROP TABLE`,
+  `CREATE OR REPLACE TABLE ... AS`, `ALTER TABLE ... ADD COLUMN`) or runs
+  `ducklake_expire_snapshots()`, while DuckDB still considers the plan current.
+  The statement then ran on freed memory
+  ([duckdb/duckdb#28326](https://github.com/duckdb/duckdb/issues/28326),
+  [duckdb/ducklake#1911](https://github.com/duckdb/ducklake/pull/1911), not yet
+  released):
+  - **Edge channel (DuckDB 2.0.1):** with several sessions writing to one catalog
+    in autocommit, the server died with `SIGSEGV` or `SIGBUS` (exit code 139 or
+    135, nothing in the log) within seconds.
+  - **Stable channel (DuckDB 1.5.6):** seen when a statement prepared earlier
+    ran inside an explicit transaction that began before the other session's
+    schema change: the server crashed, or an `INSERT` reported its row and the
+    following `COMMIT` failed with *"cannot commit - no transaction is active"*.
+
+  GizmoSQL now has DuckDB bind such a statement again inside the transaction that
+  runs it, so it never uses a plan from an earlier transaction. That costs the
+  bind and plan step once more per execution (no parsing, and no additional
+  query to the DuckLake metadata catalog); executing a prepared statement inside
+  the transaction it was prepared in, and every statement that touches no
+  DuckLake catalog, is unchanged. Two things follow for a prepared statement on
+  a DuckLake catalog that is kept and run in later transactions: unqualified
+  table names are resolved when it runs, and if they would now resolve to a
+  different catalog than when it was prepared (after `USE other_catalog`), the
+  statement is refused with *"This prepared statement now resolves to catalog
+  ... Prepare the statement again."* instead of running against a catalog its
+  access was never checked for
+  ([DuckLake troubleshooting](docs/ducklake.md#troubleshooting)).
+
 ## [1.42.4] - 2026-11-25
 
 ### Security

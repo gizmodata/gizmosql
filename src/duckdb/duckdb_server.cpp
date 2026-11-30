@@ -18,6 +18,7 @@
 #include "duckdb_server.h"
 #include "duckdb_static_extensions.h"
 #include "duckdb_compat.h"
+#include "ducklake_plan_guard.h"
 
 #include <duckdb.hpp>
 
@@ -1270,6 +1271,9 @@ class DuckDBFlightSqlServer::Impl {
 
       new_session->connection =
           std::make_shared<gizmosql::TrackedDuckDBConnection>(*db_instance_);
+      // Prepared statements on DuckLake catalogs are re-bound in the transaction
+      // that executes them (see DuckLakePlanGuard).
+      RegisterDuckLakePlanGuard(new_session->connection->Get());
 #ifdef GIZMOSQL_ENTERPRISE
       // A token scoped by catalog_access rules may only reach remote storage under
       // its catalogs' data paths (see RemotePathScope). The statement layer fills

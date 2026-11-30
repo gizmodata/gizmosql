@@ -391,6 +391,29 @@ Verify the PostgreSQL user has permissions to create tables in the metadata data
 GRANT ALL PRIVILEGES ON DATABASE ducklake_catalog TO postgres;
 ```
 
+### "This prepared statement now resolves to catalog ..."
+
+A statement on a DuckLake catalog that runs in a later transaction than the one
+it was prepared in is bound again when it runs. GizmoSQL prepares a statement in
+one transaction and executes it in the next, so in autocommit that is every
+statement; a statement prepared and executed inside one explicit transaction
+(`BEGIN` ... `COMMIT`) keeps its plan. Binding again is what keeps the statement
+safe when another session changes the catalog in between: DuckLake only keeps
+the catalog objects of a prepared plan alive while the transaction that bound it
+is open.
+
+For a prepared statement you keep and run several times, this means unqualified
+table names are resolved each time it runs. If a name would now resolve to a
+table in a different catalog than when you prepared the statement (for example
+after `USE other_catalog`), GizmoSQL refuses to run it:
+
+```
+Binder Error: This prepared statement now resolves to catalog "other_catalog", which it did not use when it was prepared (the session's catalog or search path changed, or an object it names was replaced). Prepare the statement again.
+```
+
+Prepare the statement again, or qualify its table names
+(`my_ducklake.main.my_table`).
+
 ## Additional Resources
 
 - [DuckLake Official Documentation](https://ducklake.select/docs/stable/) - Comprehensive guide to DuckLake features, storage options, and configuration
