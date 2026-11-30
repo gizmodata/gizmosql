@@ -1068,13 +1068,16 @@ jobs:
       # fail at configure with "not a full path to an existing compiler tool".
       # With the version in the key, a toolset change is a cold build instead.
       #
-      # The build-tree caches (Arrow & friends, DuckDB) are keyed on the
-      # workspace path as well: the trees record it too, and windows-11-arm
-      # runners check out under C:\a or D:\a from one run to the next (Nov
-      # 2026). A tree restored under the other drive failed at configure with
-      # "The current CMakeCache.txt directory ... is different than the
-      # directory ... where CMakeCache.txt was created". vcpkg installs to
-      # C:\vcpkg on every runner, so its cache does not need this.
+      # They are keyed on the workspace path as well: windows-11-arm runners
+      # check out under C:\a or D:\a from one run to the next (Nov 2026).
+      #  - The build trees (Arrow & friends, DuckDB) record the path. A tree
+      #    restored under the other drive failed at configure with "The current
+      #    CMakeCache.txt directory ... is different than the directory ...
+      #    where CMakeCache.txt was created".
+      #  - actions/cache stores C:\vcpkg\installed relative to the workspace
+      #    (..\..\..\vcpkg\installed), so on a D:\a runner the vcpkg cache
+      #    "restored" to D:\vcpkg\installed, C:\vcpkg stayed empty, and a cold
+      #    Arrow configure failed with "Could NOT find ZLIB".
       - name: Resolve MSVC toolset version and workspace for cache keys
         id: msvc
         shell: pwsh
@@ -1094,9 +1097,9 @@ jobs:
           path: ${{ env.VCPKG_ROOT }}/installed
           # Keyed on the package list, not the workflow file, so unrelated
           # workflow edits do not rebuild OpenSSL/Boost from source.
-          key: vcpkg-v2-${{ env.VCPKG_DEFAULT_TRIPLET }}-msvc${{ steps.msvc.outputs.version }}-${{ env.VCPKG_PACKAGES_KEY }}
+          key: vcpkg-v2-${{ env.VCPKG_DEFAULT_TRIPLET }}-msvc${{ steps.msvc.outputs.version }}-${{ steps.msvc.outputs.workspace }}-${{ env.VCPKG_PACKAGES_KEY }}
           restore-keys: |
-            vcpkg-v2-${{ env.VCPKG_DEFAULT_TRIPLET }}-msvc${{ steps.msvc.outputs.version }}-
+            vcpkg-v2-${{ env.VCPKG_DEFAULT_TRIPLET }}-msvc${{ steps.msvc.outputs.version }}-${{ steps.msvc.outputs.workspace }}-
 
       - name: Install vcpkg dependencies
         if: steps.vcpkg-cache.outputs.cache-hit != 'true'
@@ -1108,7 +1111,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: ${{ env.VCPKG_ROOT }}/installed
-          key: vcpkg-v2-${{ env.VCPKG_DEFAULT_TRIPLET }}-msvc${{ steps.msvc.outputs.version }}-${{ env.VCPKG_PACKAGES_KEY }}
+          key: vcpkg-v2-${{ env.VCPKG_DEFAULT_TRIPLET }}-msvc${{ steps.msvc.outputs.version }}-${{ steps.msvc.outputs.workspace }}-${{ env.VCPKG_PACKAGES_KEY }}
 
       - name: Resolve DuckDB version for the cache key
         id: duckdb-tag
