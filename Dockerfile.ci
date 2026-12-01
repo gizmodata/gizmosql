@@ -24,13 +24,15 @@ FROM python:3.12-slim-trixie AS builder
 
 ARG TARGETPLATFORM
 
-RUN apt-get update && \
+# apt retries each failed fetch 5 times with backoff (the setting is removed again at the end of this RUN).
+RUN echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries && \
+    apt-get update && \
     apt-get install -y --no-install-recommends \
     curl \
     unzip \
     tar \
     ca-certificates && \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* /etc/apt/apt.conf.d/80-retries
 
 # AWS CLI v2 — self-contained install under /usr/local/aws-cli with symlinks
 # in /usr/local/bin (relocatable; bundles its own Python runtime).
@@ -38,7 +40,7 @@ RUN case ${TARGETPLATFORM} in \
          "linux/amd64")  AWSCLI_FILE=https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip  ;; \
          "linux/arm64")  AWSCLI_FILE=https://awscli.amazonaws.com/awscli-exe-linux-aarch64.zip  ;; \
     esac && \
-    curl --location "${AWSCLI_FILE}" -o "awscliv2.zip" && \
+    curl --fail --location --show-error --no-progress-meter --retry 5 --retry-all-errors --retry-max-time 120 --proto =https --proto-redir =https "${AWSCLI_FILE}" -o "awscliv2.zip" && \
     unzip -q awscliv2.zip && \
     ./aws/install && \
     rm -rf awscliv2.zip aws
@@ -48,7 +50,7 @@ RUN case ${TARGETPLATFORM} in \
          "linux/amd64")  AZCOPY_FILE=https://aka.ms/downloadazcopy-v10-linux  ;; \
          "linux/arm64")  AZCOPY_FILE=https://aka.ms/downloadazcopy-v10-linux-arm64  ;; \
     esac && \
-    curl --location "${AZCOPY_FILE}" -o "azcopy.tar.gz" && \
+    curl --fail --location --show-error --no-progress-meter --retry 5 --retry-all-errors --retry-max-time 120 --proto =https --proto-redir =https "${AZCOPY_FILE}" -o "azcopy.tar.gz" && \
     tar -xf azcopy.tar.gz && \
     mv azcopy_linux_*/azcopy /usr/local/bin/azcopy && \
     chmod +x /usr/local/bin/azcopy && \
@@ -68,13 +70,17 @@ RUN case ${TARGETPLATFORM} in \
          "linux/arm64")  DUCKDB_ARCH=arm64 ;; \
     esac && \
     if [ -n "${DUCKDB_CLI_STAGED}" ]; then \
-      curl --fail --location "https://duckdb-staging.duckdb.org/${DUCKDB_CLI_STAGED}/duckdb/duckdb/github_release/duckdb-cli-linux-${DUCKDB_ARCH}.tar.gz" \
-        | tar -xzf - -C /usr/local/bin duckdb ; \
+      curl --fail --location --show-error --no-progress-meter --retry 5 --retry-all-errors --retry-max-time 120 --proto =https --proto-redir =https -o /tmp/duckdb.tar.gz \
+        "https://duckdb-staging.duckdb.org/${DUCKDB_CLI_STAGED}/duckdb/duckdb/github_release/duckdb-cli-linux-${DUCKDB_ARCH}.tar.gz" && \
+      tar -xzf /tmp/duckdb.tar.gz -C /usr/local/bin duckdb && \
+      rm /tmp/duckdb.tar.gz ; \
     elif [ "${DUCKDB_VERSION%%.*}" -ge 2 ]; then \
-      curl --fail --location "https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}/duckdb-cli-linux-${DUCKDB_ARCH}.tar.gz" \
-        | tar -xzf - -C /usr/local/bin duckdb ; \
+      curl --fail --location --show-error --no-progress-meter --retry 5 --retry-all-errors --retry-max-time 120 --proto =https --proto-redir =https -o /tmp/duckdb.tar.gz \
+        "https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}/duckdb-cli-linux-${DUCKDB_ARCH}.tar.gz" && \
+      tar -xzf /tmp/duckdb.tar.gz -C /usr/local/bin duckdb && \
+      rm /tmp/duckdb.tar.gz ; \
     else \
-      curl --fail --location "https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}/duckdb_cli-linux-${DUCKDB_ARCH}.zip" -o /tmp/duckdb.zip && \
+      curl --fail --location --show-error --no-progress-meter --retry 5 --retry-all-errors --retry-max-time 120 --proto =https --proto-redir =https "https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}/duckdb_cli-linux-${DUCKDB_ARCH}.zip" -o /tmp/duckdb.zip && \
       unzip -q /tmp/duckdb.zip -d /usr/local/bin && \
       rm /tmp/duckdb.zip ; \
     fi
@@ -96,7 +102,10 @@ RUN printf "I'm building for TARGETPLATFORM=${TARGETPLATFORM}" \
 # Runtime packages only. dist-upgrade pulls the latest base security fixes.
 # Azure CLI is installed via Microsoft's official apt repository; the repo
 # tooling (gnupg/lsb-release) is purged afterwards to keep the surface small.
-RUN apt-get update && \
+# apt retries each failed fetch 5 times with backoff (the setting is removed again at the end of this RUN).
+# It covers the Azure CLI install script's own apt calls too.
+RUN echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries && \
+    apt-get update && \
     apt-get dist-upgrade --yes && \
     apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -107,11 +116,13 @@ RUN apt-get update && \
     sqlite3 \
     gnupg \
     lsb-release && \
-    curl -sL https://aka.ms/InstallAzureCLIDeb | bash && \
+    curl --fail --location --show-error --no-progress-meter --retry 5 --retry-all-errors --retry-max-time 120 --proto =https --proto-redir =https https://aka.ms/InstallAzureCLIDeb -o /tmp/install-azure-cli.sh && \
+    bash /tmp/install-azure-cli.sh && \
+    rm /tmp/install-azure-cli.sh && \
     apt-get purge -y gnupg lsb-release && \
     apt-get autoremove -y && \
     apt-get clean && \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* /etc/apt/apt.conf.d/80-retries
 
 # Copy the relocatable CLIs from the builder stage.
 # NOTE: /usr/local/bin/aws and /usr/local/bin/aws_completer are symlinks into
@@ -162,7 +173,7 @@ ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
 COPY --chown=app_user:app_user scripts scripts
 
 # Get the SQLite3 database file
-RUN curl --location https://github.com/lovasoa/TPCH-sqlite/releases/download/v1.0/TPC-H-small.db -o data/TPC-H-small.db --create-dirs
+RUN curl --fail --location --show-error --no-progress-meter --retry 5 --retry-all-errors --retry-max-time 120 --proto =https --proto-redir =https https://github.com/lovasoa/TPCH-sqlite/releases/download/v1.0/TPC-H-small.db -o data/TPC-H-small.db --create-dirs
 
 # Install Python requirements
 COPY --chown=app_user:app_user requirements.txt .

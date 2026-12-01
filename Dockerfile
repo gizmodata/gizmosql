@@ -9,7 +9,9 @@ RUN printf "I'm building for TARGETPLATFORM=${TARGETPLATFORM}" \
     && printf "With uname -s : " && uname -s \
     && printf "and  uname -m : " && uname -m
 
-RUN apt-get update && \
+# apt retries each failed fetch 5 times with backoff (the setting is removed again at the end of this RUN).
+RUN echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries && \
+    apt-get update && \
     apt-get dist-upgrade --yes && \
     apt-get install -y \
     build-essential \
@@ -27,27 +29,29 @@ RUN apt-get update && \
     sqlite3 \
     vim && \
     apt-get clean && \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* /etc/apt/apt.conf.d/80-retries
 
 # Setup the AWS Client (so we can copy S3 files to the container if needed)
 RUN case ${TARGETPLATFORM} in \
          "linux/amd64")  AWSCLI_FILE=https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip  ;; \
          "linux/arm64")  AWSCLI_FILE=https://awscli.amazonaws.com/awscli-exe-linux-aarch64.zip  ;; \
     esac && \
-    curl "${AWSCLI_FILE}" -o "awscliv2.zip" && \
+    curl --fail --location --show-error --no-progress-meter --retry 5 --retry-all-errors --retry-max-time 120 --proto =https --proto-redir =https "${AWSCLI_FILE}" -o "awscliv2.zip" && \
     unzip awscliv2.zip && \
     aws/install && \
     rm -f awscliv2.zip
 
 # Setup Azure Client (so we can copy Azure files to the container if needed)
-RUN curl -sL https://aka.ms/InstallAzureCLIDeb | bash
+RUN curl --fail --location --show-error --no-progress-meter --retry 5 --retry-all-errors --retry-max-time 120 --proto =https --proto-redir =https https://aka.ms/InstallAzureCLIDeb -o /tmp/install-azure-cli.sh && \
+    bash /tmp/install-azure-cli.sh && \
+    rm /tmp/install-azure-cli.sh
 
 # Install AZCopy
 RUN case ${TARGETPLATFORM} in \
          "linux/amd64")  AZCOPY_FILE=https://aka.ms/downloadazcopy-v10-linux  ;; \
          "linux/arm64")  AZCOPY_FILE=https://aka.ms/downloadazcopy-v10-linux-arm64  ;; \
     esac && \
-    curl --location "${AZCOPY_FILE}" -o "azcopy.tar.gz" && \
+    curl --fail --location --show-error --no-progress-meter --retry 5 --retry-all-errors --retry-max-time 120 --proto =https --proto-redir =https "${AZCOPY_FILE}" -o "azcopy.tar.gz" && \
     tar -xvf azcopy.tar.gz && \
     mv azcopy_linux_*/azcopy /usr/bin/azcopy && \
     rm -rf azcopy_linux_* azcopy.tar.gz
@@ -81,7 +85,7 @@ COPY --chown=app_user:app_user scripts scripts
 
 # Get the SQLite3 database file
 RUN mkdir data && \
-    wget https://github.com/lovasoa/TPCH-sqlite/releases/download/v1.0/TPC-H-small.db -O data/TPC-H-small.db
+    curl --fail --location --show-error --no-progress-meter --retry 5 --retry-all-errors --retry-max-time 120 --proto =https --proto-redir =https https://github.com/lovasoa/TPCH-sqlite/releases/download/v1.0/TPC-H-small.db -o data/TPC-H-small.db
 
 # Install Python requirements
 COPY --chown=app_user:app_user ./requirements.txt ./
@@ -116,7 +120,7 @@ RUN case ${TARGETPLATFORM} in \
          "linux/amd64")  DUCKDB_FILE=https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}/duckdb_cli-linux-amd64.zip  ;; \
          "linux/arm64")  DUCKDB_FILE=https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}/duckdb_cli-linux-arm64.zip  ;; \
     esac && \
-    curl --output /tmp/duckdb.zip --location ${DUCKDB_FILE} && \
+    curl --fail --location --show-error --no-progress-meter --retry 5 --retry-all-errors --retry-max-time 120 --proto =https --proto-redir =https --output /tmp/duckdb.zip "${DUCKDB_FILE}" && \
     unzip /tmp/duckdb.zip -d /usr/local/bin && \
     rm /tmp/duckdb.zip
 

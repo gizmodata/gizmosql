@@ -6,9 +6,14 @@ cmake_minimum_required(VERSION 3.25)
 
 # Only need GTest, since Arrow & friends already defined in root CMakeLists
 include(FetchContent)
+# Downloaded with retries first (cmake/RetryDownload.cmake, included by the
+# root CMakeLists.txt); FetchContent then extracts the local file.
+gizmosql_download_file(NAME googletest
+        URL https://github.com/google/googletest/archive/refs/tags/v1.18.0.zip
+        OUTPUT_VARIABLE GIZMOSQL_GOOGLETEST_ARCHIVE)
 FetchContent_Declare(
         googletest
-        URL https://github.com/google/googletest/archive/refs/tags/v1.18.0.zip
+        URL "${GIZMOSQL_GOOGLETEST_ARCHIVE}"
 )
 FetchContent_MakeAvailable(googletest)
 

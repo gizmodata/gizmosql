@@ -33,7 +33,9 @@ USER root
 
 # Install dbc, install the drivers system-wide, then remove dbc and all download
 # caches in the same layer so only the driver payload (/etc/adbc/drivers) remains.
-RUN curl -LsSf https://dbc.columnar.tech/install.sh | sh \
+RUN curl --fail --location --show-error --no-progress-meter --retry 5 --retry-all-errors --retry-max-time 120 --proto =https --proto-redir =https https://dbc.columnar.tech/install.sh -o /tmp/install-dbc.sh \
+    && sh /tmp/install-dbc.sh \
+    && rm /tmp/install-dbc.sh \
     && export PATH="/root/.local/bin:${PATH}" \
     && for d in ${ADBC_DRIVERS}; do \
          echo ">>> installing ADBC driver: $d"; \
@@ -58,7 +60,7 @@ RUN curl -LsSf https://dbc.columnar.tech/install.sh | sh \
 # so it too can be loaded by name (driver 'gizmosql').
 RUN set -eux; \
     PKG="libadbc_driver_gizmosql-${GIZMOSQL_ADBC_VERSION}-linux_${TARGETARCH}"; \
-    curl -LsSf -o /tmp/gizmosql-adbc.tar.gz \
+    curl --fail --location --show-error --no-progress-meter --retry 5 --retry-all-errors --retry-max-time 120 --proto =https --proto-redir =https -o /tmp/gizmosql-adbc.tar.gz \
       "https://github.com/gizmodata/gizmosql-adbc/releases/download/${GIZMOSQL_ADBC_VERSION}/${PKG}.tar.gz"; \
     tar xzf /tmp/gizmosql-adbc.tar.gz -C /tmp; \
     install -m 0755 "/tmp/${PKG}/libadbc_driver_gizmosql.so" /usr/local/lib/; \
@@ -78,8 +80,8 @@ RUN set -eux; \
       name="$1"; repo="$2"; version="$3"; entrypoint="$4"; title="$5"; \
       lib="libadbc_driver_${name}-linux-${TARGETARCH}.so"; \
       base="https://github.com/gizmodata/${repo}/releases/download/${version}"; \
-      curl -LsSf -o "/tmp/${lib}" "${base}/${lib}"; \
-      curl -LsSf -o "/tmp/${lib}.sha256" "${base}/${lib}.sha256"; \
+      curl --fail --location --show-error --no-progress-meter --retry 5 --retry-all-errors --retry-max-time 120 --proto =https --proto-redir =https -o "/tmp/${lib}" "${base}/${lib}"; \
+      curl --fail --location --show-error --no-progress-meter --retry 5 --retry-all-errors --retry-max-time 120 --proto =https --proto-redir =https -o "/tmp/${lib}.sha256" "${base}/${lib}.sha256"; \
       (cd /tmp && echo "$(cut -d' ' -f1 "${lib}.sha256")  ${lib}" | sha256sum -c -); \
       install -m 0755 "/tmp/${lib}" "/usr/local/lib/libadbc_driver_${name}.so"; \
       rm -f "/tmp/${lib}" "/tmp/${lib}.sha256"; \

@@ -59,8 +59,8 @@ jobs:
 
       - name: Install build requirements
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang ninja-build libboost-program-options-dev \
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -y -qq clang ninja-build libboost-program-options-dev \
             libboost-dev libssl-dev libcurl4-openssl-dev automake libtool pkg-config flex bison
           clang --version | head -1
 

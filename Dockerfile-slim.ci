@@ -9,14 +9,16 @@ RUN printf "I'm building for TARGETPLATFORM=${TARGETPLATFORM}" \
     && printf "With uname -s : " && uname -s \
     && printf "and  uname -m : " && uname -m
 
-RUN apt-get update && \
+# apt retries each failed fetch 5 times with backoff (the setting is removed again at the end of this RUN).
+RUN echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries && \
+    apt-get update && \
     apt-get dist-upgrade --yes && \
     apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     numactl && \
     apt-get clean && \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* /etc/apt/apt.conf.d/80-retries
 
 # Create an application user
 RUN useradd app_user --create-home

@@ -64,8 +64,11 @@ dnf install -y --setopt=install_weak_deps=False \
 if [ ! -f "${DEPS_PREFIX}/.openssl-${OPENSSL_VERSION}.stamp" ]; then
     rm -rf /tmp/openssl-src
     mkdir -p /tmp/openssl-src
-    curl -fsSL "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" \
-        | tar -xz -C /tmp/openssl-src --strip-components=1
+    bash "${REPO_ROOT}/scripts/download_with_retry.sh" \
+        "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" \
+        /tmp/openssl.tar.gz
+    tar -xzf /tmp/openssl.tar.gz -C /tmp/openssl-src --strip-components=1
+    rm -f /tmp/openssl.tar.gz
     pushd /tmp/openssl-src
     ./config no-shared no-tests no-docs --prefix="${DEPS_PREFIX}" --libdir=lib
     make -j"${NPROC}" build_libs
@@ -85,8 +88,11 @@ if [ ! -f "${DEPS_PREFIX}/.boost-${BOOST_VERSION}.stamp" ]; then
     BOOST_UNDER=${BOOST_VERSION//./_}
     rm -rf /tmp/boost-src
     mkdir -p /tmp/boost-src
-    curl -fsSL "https://archives.boost.io/release/${BOOST_VERSION}/source/boost_${BOOST_UNDER}.tar.gz" \
-        | tar -xz -C /tmp/boost-src --strip-components=1
+    bash "${REPO_ROOT}/scripts/download_with_retry.sh" \
+        "https://archives.boost.io/release/${BOOST_VERSION}/source/boost_${BOOST_UNDER}.tar.gz" \
+        /tmp/boost.tar.gz
+    tar -xzf /tmp/boost.tar.gz -C /tmp/boost-src --strip-components=1
+    rm -f /tmp/boost.tar.gz
     pushd /tmp/boost-src
     ./bootstrap.sh --with-libraries=program_options --prefix="${DEPS_PREFIX}"
     ./b2 -j"${NPROC}" link=static variant=release install
