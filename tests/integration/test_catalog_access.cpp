@@ -19,6 +19,7 @@
 
 #include <filesystem>
 #include <algorithm>
+#include <atomic>
 #include <set>
 #include <thread>
 #include <chrono>
@@ -1449,6 +1450,147 @@ TEST_F(CatalogAccessServerFixture, MultiStatementBatchRunsExactlyOnce) {
   AdminExecute(GetPort(), GetUsername(), GetPassword(),
                "INSERT INTO once_multi VALUES (2); SELECT count(*) FROM once_multi");
   EXPECT_EQ(AdminCountRows(GetPort(), GetUsername(), GetPassword(), "once_multi"), 2);
+}
+
+// Several batches of one session can be in flight at once (two connections
+// presenting the same token share the session). Each one's statements are
+// checked, whatever the others are doing and whenever they end.
+TEST_F(CatalogAccessServerFixture, ConcurrentBatchesOnOneSessionAreEachChecked) {
+  ASSERT_TRUE(IsServerReady()) << "Server not ready";
+  const std::string token = CreateTestJWT("concurrent_batches_user", "admin");
+  const std::string system_catalog = gizmosql::kSystemCatalogName;
+  const std::string created = "duckdb_tables() WHERE database_name = '" + system_catalog +
+                              "' AND table_name LIKE 'concurrent_batch_%'";
+  ASSERT_EQ(AdminCountRows(GetPort(), GetUsername(), GetPassword(), created), 0);
+
+  std::atomic<bool> stop{false};
+  std::atomic<int64_t> allowed_batches{0};
+  std::atomic<int64_t> refused{0};
+  std::atomic<int64_t> accepted{0};
+  std::atomic<int64_t> other_errors{0};
+  std::string first_other_error;
+
+  // Batches the session may run, one after the other.
+  std::thread allowed([&] {
+    auto call_options = GetCallOptionsWithToken(token);
+    auto client = CreateClientWithToken(token).ValueOrDie();
+    while (!stop.load()) {
+      if (ExecuteAndConsume(*client, call_options,
+                            "SELECT 1; SELECT count(*) FROM range(2000000)")
+              .ok()) {
+        ++allowed_batches;
+      }
+    }
+  });
+  // Batches it may not run, at the same time.
+  std::thread forbidden([&] {
+    auto call_options = GetCallOptionsWithToken(token);
+    auto client = CreateClientWithToken(token).ValueOrDie();
+    for (int64_t i = 0; !stop.load(); ++i) {
+      auto status = ExecuteAndConsume(*client, call_options,
+                                      "SELECT 1; CREATE TABLE " + system_catalog +
+                                          ".main.concurrent_batch_" + std::to_string(i) +
+                                          " AS SELECT " + std::to_string(i) + " AS i");
+      if (status.ok()) {
+        ++accepted;
+      } else if (status.ToString().find("is read-only") != std::string::npos) {
+        ++refused;
+      } else if (other_errors++ == 0) {
+        first_other_error = status.ToString();
+      }
+    }
+  });
+  std::this_thread::sleep_for(std::chrono::seconds(8));
+  stop = true;
+  allowed.join();
+  forbidden.join();
+
+  EXPECT_EQ(accepted.load(), 0);
+  EXPECT_EQ(AdminCountRows(GetPort(), GetUsername(), GetPassword(), created), 0);
+  EXPECT_EQ(other_errors.load(), 0) << first_other_error;
+  // The two kinds of batch did run side by side.
+  EXPECT_GT(refused.load(), 50);
+  EXPECT_GT(allowed_batches.load(), 50);
+}
+
+// A statement DuckDB expands into several (here a PIVOT whose columns come
+// from the data, inside CREATE TABLE AS and INSERT) is held to the session's
+// access rules in each statement it becomes, sent as a statement and run from
+// a prepared handle.
+TEST_F(CatalogAccessServerFixture, ExpandedStatementsAreChecked) {
+  ASSERT_TRUE(IsServerReady()) << "Server not ready";
+  const std::string pivot = "PIVOT (SELECT 'a' AS k, 1 AS v) ON k USING sum(v)";
+  const std::string system_catalog = gizmosql::kSystemCatalogName;
+  for (const std::string sql :
+       {std::string("CREATE OR REPLACE TABLE expanded_t (a INTEGER)"),
+        std::string("DROP TABLE IF EXISTS expanded_ok"),
+        std::string("DROP TABLE IF EXISTS expanded_readonly")}) {
+    AdminExecute(GetPort(), GetUsername(), GetPassword(), sql);
+  }
+
+  // Runs `sql` from a prepared handle `runs` times; the first failure, if any.
+  const auto run_prepared = [](FlightSqlClient& client,
+                               const arrow::flight::FlightCallOptions& call_options,
+                               const std::string& sql, int runs) -> arrow::Status {
+    ARROW_ASSIGN_OR_RAISE(auto prepared, client.Prepare(call_options, sql));
+    arrow::Status result;
+    for (int run = 0; run < runs && result.ok(); ++run) {
+      result = prepared->ExecuteUpdate(call_options).status();
+    }
+    ARROW_UNUSED(prepared->Close(call_options));
+    return result;
+  };
+
+  const std::string admin_token = CreateTestJWT("expanded_admin_user", "admin");
+  auto admin_options = GetCallOptionsWithToken(admin_token);
+  ASSERT_ARROW_OK_AND_ASSIGN(auto admin, CreateClientWithToken(admin_token));
+  const std::string readonly_token = CreateTestJWT("expanded_readonly_user", "readonly");
+  auto readonly_options = GetCallOptionsWithToken(readonly_token);
+  ASSERT_ARROW_OK_AND_ASSIGN(auto readonly, CreateClientWithToken(readonly_token));
+
+  // The system catalog is read-only for everyone.
+  const std::string into_system =
+      "CREATE TABLE " + system_catalog + ".main.expanded_system AS " + pivot;
+  for (const auto& status :
+       {ExecuteAndConsume(*admin, admin_options, into_system),
+        run_prepared(*admin, admin_options, into_system, 1),
+        ExecuteAndConsume(*admin, admin_options, "SELECT 1; " + into_system)}) {
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(status.ToString().find("is read-only"), std::string::npos)
+        << status.ToString();
+  }
+  EXPECT_EQ(AdminCountRows(GetPort(), GetUsername(), GetPassword(),
+                           "duckdb_tables() WHERE table_name = 'expanded_system'"),
+            0);
+
+  // A readonly session writes nothing.
+  for (const std::string sql : {"INSERT INTO expanded_t SELECT a FROM (" + pivot + ")",
+                                "CREATE TABLE expanded_readonly AS " + pivot}) {
+    for (const auto& status : {ExecuteAndConsume(*readonly, readonly_options, sql),
+                               run_prepared(*readonly, readonly_options, sql, 1)}) {
+      ASSERT_FALSE(status.ok()) << sql;
+      EXPECT_NE(status.ToString().find("has a readonly session"), std::string::npos)
+          << sql << ": " << status.ToString();
+    }
+  }
+  EXPECT_EQ(AdminCountRows(GetPort(), GetUsername(), GetPassword(), "expanded_t"), 0);
+  EXPECT_EQ(AdminCountRows(GetPort(), GetUsername(), GetPassword(),
+                           "duckdb_tables() WHERE table_name = 'expanded_readonly'"),
+            0);
+
+  // Positive twins: what each session may do with such a statement still works.
+  ASSERT_ARROW_OK(ExecuteAndConsume(*readonly, readonly_options, pivot));
+  ASSERT_ARROW_OK(
+      ExecuteAndConsume(*admin, admin_options, "CREATE TABLE expanded_ok AS " + pivot));
+  EXPECT_EQ(AdminCountRows(GetPort(), GetUsername(), GetPassword(), "expanded_ok"), 1);
+#if GIZMOSQL_DUCKDB_MAJOR_VERSION >= 2
+  // DuckDB 2.x runs it from a prepared handle, each time the handle runs.
+  ASSERT_ARROW_OK(run_prepared(
+      *admin, admin_options, "INSERT INTO expanded_t SELECT a FROM (" + pivot + ")", 2));
+  EXPECT_EQ(AdminCountRows(GetPort(), GetUsername(), GetPassword(), "expanded_t"), 2);
+#endif
+  AdminExecute(GetPort(), GetUsername(), GetPassword(), "DROP TABLE expanded_ok");
+  AdminExecute(GetPort(), GetUsername(), GetPassword(), "DROP TABLE expanded_t");
 }
 
 // PIVOT is also run through the direct-execution fallback (DuckDB expands it

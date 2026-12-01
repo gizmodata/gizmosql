@@ -18,14 +18,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   branch ahead of this change.
 
 ### Security
-- **A prepared statement that is bound again is checked like a newly prepared
-  one.** DuckDB binds a prepared statement again before running it in some
-  situations (after a schema change in a catalog it uses, after a catalog
-  switch, when a parameter arrives with another type). The statement as bound
-  again is now checked against the session's access rules, the same rules and
-  the same error as for a newly prepared statement, on every channel. With
-  session instrumentation (Enterprise), a refusal is recorded in
-  `sql_statements` as a statement of its own.
+- **Every statement DuckDB plans for a session is checked like a newly prepared
+  one.** GizmoSQL checks a statement against the session's access rules when it
+  prepares it. Statements that DuckDB plans afterwards are now held to the same
+  rules, with the same error, on every channel:
+  - a prepared statement that DuckDB binds again before running it (after a
+    schema change in a catalog it uses, after a catalog switch, when a parameter
+    arrives with another type);
+  - the statements of a multi-statement batch;
+  - the statements that DuckDB expands one statement into when it runs (a
+    `PIVOT` whose columns come from the data, for one).
+
+  With session instrumentation (Enterprise), a refusal is recorded in
+  `sql_statements` as a statement of its own. On the edge channel, the result
+  of a statement that DuckDB expands is now computed completely before its
+  first rows are returned, as it already was on the stable and LTS channels.
 
 ### Fixed
 - **A statement on a DuckLake catalog no longer crashes the server when another

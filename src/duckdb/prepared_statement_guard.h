@@ -66,11 +66,23 @@
 // search path as they are now, so the statement that runs can differ from the
 // one that was prepared and checked.
 //  - The session's access rules are applied to the statement as re-bound
-//    (CheckReboundStatementAccess, the rules of DuckDBStatement::Create).
+//    (CheckPlannedStatementAccess, the rules of DuckDBStatement::Create).
 //  - A statement on a DuckLake catalog must still resolve to catalogs it used
 //    when it was prepared; otherwise it is refused and has to be prepared
 //    again, instead of quietly running against another catalog.
 // Nothing is checked, and nothing more is done, when the plan is reused.
+//
+// 3. It is where the statements DuckDB plans by itself meet the session's
+//    access rules.
+//
+// DuckDBStatement::Create checks the statement it prepares. DuckDB also plans
+// statements Create never sees in that form: each statement of SQL text that
+// cannot be prepared as one statement, and the statements a prepared one
+// expands into when it runs. Every statement planned on the connection passes
+// through OnFinalizePrepare here, and CheckPlannedStatementAccess decides from
+// the client statement the calling thread is running whether it is one of
+// those. The guard is registered once, for the life of the session, so
+// several statements of one session in flight at once are each checked.
 
 #include <duckdb.hpp>
 
@@ -147,22 +159,16 @@ class PreparedStatementGuard : public duckdb::ClientContextState {
         bound_in_transaction_.insert(prepared);
       }
     }
-    if (!rebinds.empty()) {
-      auto session = session_.lock();
-      if (!session) {
-        throw duckdb::PermissionException("Access denied: the session has ended.");
+    CheckPlannedStatementAccess(session_, planned, /*is_rebound=*/!rebinds.empty());
+    // One statement can answer for several re-binds: re-binding a statement
+    // whose text is EXECUTE p re-binds p as well.
+    for (const auto& rebind : rebinds) {
+      if (!rebind.must_keep_catalogs) continue;
+      for (const auto& entry : planned.properties.read_databases) {
+        RequirePreparedCatalog(rebind.read, compat::Str(entry.first));
       }
-      CheckReboundStatementAccess(session, planned.properties);
-      // One statement can answer for several re-binds: re-binding a statement
-      // whose text is EXECUTE p re-binds p as well.
-      for (const auto& rebind : rebinds) {
-        if (!rebind.must_keep_catalogs) continue;
-        for (const auto& entry : planned.properties.read_databases) {
-          RequirePreparedCatalog(rebind.read, compat::Str(entry.first));
-        }
-        for (const auto& entry : planned.properties.modified_databases) {
-          RequirePreparedCatalog(rebind.modified, compat::Str(entry.first));
-        }
+      for (const auto& entry : planned.properties.modified_databases) {
+        RequirePreparedCatalog(rebind.modified, compat::Str(entry.first));
       }
     }
     return duckdb::RebindQueryInfo::DO_NOT_REBIND;
@@ -291,6 +297,13 @@ class PreparedStatementGuard : public duckdb::ClientContextState {
 };
 
 // Registers the guard on a session's connection.
+// Whether a session's guard is registered on `context`. The access checks on
+// statements DuckDB plans by itself depend on it.
+inline bool IsPreparedStatementGuardRegistered(duckdb::ClientContext& context) {
+  return context.registered_state->Get<PreparedStatementGuard>(
+             PreparedStatementGuard::kStateName) != nullptr;
+}
+
 inline void RegisterPreparedStatementGuard(
     const std::shared_ptr<ClientSession>& session) {
   session->connection->Get().context->registered_state->Insert(
