@@ -2680,9 +2680,11 @@ arrow::Result<int> DuckDBStatement::ExecuteImpl() {
     query_profile_mode_ = GetSessionOrServerCaptureProfile(session);
     auto& cfg = duckdb::ClientConfig::GetConfig(*client_context_);
     if (query_profile_mode_ == QueryProfileMode::kOff) {
-      cfg.enable_profiler = false;
+      // Only written when it changes something: another statement of this
+      // session can be running on the connection right now, reading these.
+      if (cfg.enable_profiler) cfg.enable_profiler = false;
 #if GIZMOSQL_DUCKDB_MAJOR_VERSION < 2
-      cfg.enable_detailed_profiling = false;
+      if (cfg.enable_detailed_profiling) cfg.enable_detailed_profiling = false;
 #endif
     } else {
       cfg.enable_profiler = true;
