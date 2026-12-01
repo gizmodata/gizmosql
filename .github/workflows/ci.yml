@@ -99,8 +99,8 @@ jobs:
       - name: Install pinned quality tools
         run: |
           python -m pip install -r scripts/quality-requirements.txt
-          sudo apt-get update -qq
-          sudo apt-get install -y shellcheck
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -y shellcheck
       - name: Select comparison commit
         env:
           BEFORE: ${{ github.event.before }}
@@ -749,7 +749,7 @@ jobs:
         run: |
           OIDC="https://token.actions.githubusercontent.com/.well-known/openid-configuration"
           docker run --rm -v "$PWD/build:/bin-under-test:ro" debian:bookworm-slim bash -c \
-            "apt-get update -qq >/dev/null && apt-get install -y -qq libcurl4 ca-certificates >/dev/null && \
+            "apt-get -o Acquire::Retries=5 update -qq >/dev/null && apt-get -o Acquire::Retries=5 install -y -qq libcurl4 ca-certificates >/dev/null && \
              /bin-under-test/gizmosql_server${{ env.bin_suffix }} --version && \
              /bin-under-test/gizmosql_server${{ env.bin_suffix }} --verify-tls '$OIDC'"
           docker run --rm -v "$PWD/build:/bin-under-test:ro" amazonlinux:2023 bash -c \

@@ -17,7 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cpp-httplib, replxx) when it failed on a download or git clone; any other
   failure, and any hash mismatch, still fails at once. Script downloads use
   `scripts/download_with_retry.sh`, and the Dockerfiles' `curl` calls use
-  `--retry 5 --retry-all-errors` over https only. Every retry is logged with
+  `--retry 5 --retry-all-errors` over https only, and their `apt-get` calls
+  (and the CI jobs' own) retry each failed fetch 5 times. Every retry is logged with
   the URL, the attempt and the error. The limits can be changed with
   `GIZMOSQL_DOWNLOAD_ATTEMPTS`, `GIZMOSQL_DOWNLOAD_RETRY_DELAY` and
   `GIZMOSQL_DOWNLOAD_TIME_LIMIT`.

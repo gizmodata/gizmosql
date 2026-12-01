@@ -9,7 +9,9 @@ RUN printf "I'm building for TARGETPLATFORM=${TARGETPLATFORM}" \
     && printf "With uname -s : " && uname -s \
     && printf "and  uname -m : " && uname -m
 
-RUN apt-get update && \
+# apt retries each failed fetch 5 times with backoff (the setting is removed again at the end of this RUN).
+RUN echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries && \
+    apt-get update && \
     apt-get dist-upgrade --yes && \
     apt-get install -y \
     build-essential \
@@ -27,7 +29,7 @@ RUN apt-get update && \
     sqlite3 \
     vim && \
     apt-get clean && \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* /etc/apt/apt.conf.d/80-retries
 
 # Setup the AWS Client (so we can copy S3 files to the container if needed)
 RUN case ${TARGETPLATFORM} in \

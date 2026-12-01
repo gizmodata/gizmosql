@@ -24,13 +24,15 @@ FROM python:3.12-slim-trixie AS builder
 
 ARG TARGETPLATFORM
 
-RUN apt-get update && \
+# apt retries each failed fetch 5 times with backoff (the setting is removed again at the end of this RUN).
+RUN echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries && \
+    apt-get update && \
     apt-get install -y --no-install-recommends \
     curl \
     unzip \
     tar \
     ca-certificates && \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* /etc/apt/apt.conf.d/80-retries
 
 # AWS CLI v2 — self-contained install under /usr/local/aws-cli with symlinks
 # in /usr/local/bin (relocatable; bundles its own Python runtime).
@@ -100,7 +102,10 @@ RUN printf "I'm building for TARGETPLATFORM=${TARGETPLATFORM}" \
 # Runtime packages only. dist-upgrade pulls the latest base security fixes.
 # Azure CLI is installed via Microsoft's official apt repository; the repo
 # tooling (gnupg/lsb-release) is purged afterwards to keep the surface small.
-RUN apt-get update && \
+# apt retries each failed fetch 5 times with backoff (the setting is removed again at the end of this RUN).
+# It covers the Azure CLI install script's own apt calls too.
+RUN echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries && \
+    apt-get update && \
     apt-get dist-upgrade --yes && \
     apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -117,7 +122,7 @@ RUN apt-get update && \
     apt-get purge -y gnupg lsb-release && \
     apt-get autoremove -y && \
     apt-get clean && \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* /etc/apt/apt.conf.d/80-retries
 
 # Copy the relocatable CLIs from the builder stage.
 # NOTE: /usr/local/bin/aws and /usr/local/bin/aws_completer are symlinks into
