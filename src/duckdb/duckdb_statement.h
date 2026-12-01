@@ -48,6 +48,21 @@ namespace gizmosql::ddb {
 bool CatalogExistsOnConnection(duckdb::Connection& connection,
                                const std::string& catalog_name);
 
+/// Called by the session's PreparedStatementGuard for every statement DuckDB
+/// plans on the session's connection. Applies the access rules of a newly
+/// prepared statement (the ones DuckDBStatement::Create applies) to `planned`
+/// when it is a statement Create has not checked in this form:
+///  - a prepared statement DuckDB has bound again (`is_rebound`);
+///  - a statement of SQL text that runs without being prepared as one statement
+///    (several statements, or one that DuckDB expands into several);
+///  - a statement that a prepared statement expands into when it runs.
+/// Which of these applies is taken from what the calling thread's client
+/// statement is doing. Throws duckdb::PermissionException when the session may
+/// not run `planned`; the client statement then fails with the status a fresh
+/// prepare of a refused statement returns.
+void CheckPlannedStatementAccess(const std::weak_ptr<ClientSession>& session,
+                                 duckdb::PreparedStatementData& planned, bool is_rebound);
+
 #ifdef GIZMOSQL_ENTERPRISE
 class StatementInstrumentation;
 class ExecutionInstrumentation;
@@ -115,6 +130,10 @@ class DuckDBStatement {
   // direct path but stay lazy: their schema is fixed and computing it runs
   // nothing.
   bool IsDirectExecution() const { return use_direct_execution_ && !is_gizmosql_admin_; }
+  /// Direct execution of text that is not made of queries only: it changes
+  /// something when it runs, so it runs when a client executes it and at no
+  /// other time, and its result schema is not known before that.
+  bool RunsOnlyWhenExecuted() const { return IsDirectExecution() && !only_queries_; }
 
   // Serializes prepared bind/update/GetFlightInfo/DoGet operations on one
   // handle. Take it with AcquireExecutionLock(), never directly.
@@ -199,6 +218,12 @@ class DuckDBStatement {
   bool log_queries_;
   std::string logged_sql_;     // Redacted SQL safe for logging
   bool use_direct_execution_;  // Flag to indicate whether to use direct query execution
+  // Direct execution: every statement of the text is a query, so the text may
+  // be run to learn its result schema before a client executes it.
+  bool only_queries_ = false;
+  // Direct execution: query_result_ comes from a run made to learn the result
+  // schema, and no execution has taken it yet.
+  bool schema_run_pending_ = false;
   bool is_gizmosql_admin_ =
       false;  // Flag to indicate whether the statement is a GizmoSQL administrative command
   bool is_internal_ = false;  // Flag to indicate whether the statement is an internal query

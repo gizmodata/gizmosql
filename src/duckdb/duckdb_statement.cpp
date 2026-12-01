@@ -16,6 +16,10 @@
 // under the License.
 
 #include "duckdb_statement.h"
+#include "prepared_statement_guard.h"
+#include "statement_access_scope.h"
+
+#include <duckdb/parser/statement/multi_statement.hpp>
 #include "duckdb_compat.h"
 
 #include <arrow/extension/parquet_variant.h>
@@ -592,6 +596,7 @@ namespace gizmosql::ddb {
 // DatabaseManager and never touches a remote store.
 bool CatalogExistsOnConnection(duckdb::Connection& connection,
                                const std::string& catalog_name) {
+  InternalStatementScope internal;
   auto stmt = connection.Prepare(
       "SELECT 1 FROM duckdb_databases() WHERE database_name = ? LIMIT 1");
   if (!stmt || stmt->HasError()) {
@@ -786,6 +791,7 @@ QueryProfileMode GetSessionOrServerCaptureProfile(
 // Whether `catalog_name` is an attached DuckLake catalog. A qualified call such as
 // `someschema.settings()` only addresses DuckLake when the qualifier is one.
 bool IsDuckLakeCatalog(duckdb::Connection& connection, const std::string& catalog_name) {
+  InternalStatementScope internal;
   auto stmt = connection.Prepare(
       "SELECT 1 FROM duckdb_databases() WHERE database_name = ? AND type = 'ducklake' "
       "LIMIT 1");
@@ -804,8 +810,10 @@ namespace {
 // Statement-level access checks, from the statement's bound properties:
 // the read-only GizmoSQL system catalog, per-catalog read/write grants from the
 // token (Enterprise) and the legacy readonly role. Run for every prepared
-// statement in DuckDBStatement::Create(), and per statement by
-// DirectExecutionAccessGuard for SQL that cannot be prepared as one statement.
+// statement in DuckDBStatement::Create(), and by CheckPlannedStatementAccess for
+// statements DuckDB plans later: the statements of SQL that cannot be prepared
+// as one statement, statements a prepared one expands into when it runs, and
+// prepared statements that are bound again.
 arrow::Status CheckStatementAccess(const std::shared_ptr<ClientSession>& client_session,
                                    duckdb::StatementProperties stmt_properties,
                                    const std::string& handle, const std::string& logged_sql,
@@ -907,75 +915,112 @@ bool IsPivotEnumHelper(duckdb::PreparedStatementData& prepared) {
   return info.temporary && compat::TypeName(info).rfind(kPrefix, 0) == 0;
 }
 
-// Applies CheckStatementAccess() to every statement DuckDB prepares on a
-// session's connection while registered. The direct-execution fallback (SQL
-// that cannot be prepared as one statement: several statements, or one that
-// DuckDB expands into several, like PIVOT) hands DuckDB the whole text, so the
-// per-statement checks in Create() never see the individual statements;
-// DuckDB calls OnFinalizePrepare for each of them as it binds it.
-class DirectExecutionAccessGuard : public duckdb::ClientContextState {
- public:
-  static constexpr const char* kStateName = "gizmosql_direct_execution_access";
-
-  DirectExecutionAccessGuard(std::weak_ptr<ClientSession> session, std::string handle,
-                             std::string logged_sql, std::string flight_method,
-                             bool is_internal)
-      : session_(std::move(session)),
-        handle_(std::move(handle)),
-        logged_sql_(std::move(logged_sql)),
-        flight_method_(std::move(flight_method)),
-        is_internal_(is_internal) {}
-
-  // OnFinalizePrepare is only called when some registered state can request a
-  // rebind; this one never does, it only rejects.
-  bool CanRequestRebind() override { return true; }
-
-  duckdb::RebindQueryInfo OnFinalizePrepare(duckdb::ClientContext&,
-                                            duckdb::PreparedStatementData& prepared,
-                                            duckdb::PreparedStatementMode) override {
-    auto session = session_.lock();
-    if (!session) {
-      throw duckdb::PermissionException("Access denied: the session has ended.");
-    }
-    auto properties = prepared.properties;
-    if (IsPivotEnumHelper(prepared)) {
-      // Its enum's source query still goes through the read checks below.
-      auto& modified = properties.modified_databases;
-      for (auto it = modified.begin(); it != modified.end();) {
-        it = compat::Str(it->first) == TEMP_CATALOG ? modified.erase(it) : std::next(it);
-      }
-    }
-    auto status = CheckStatementAccess(session, std::move(properties), handle_,
-                                       logged_sql_, flight_method_, is_internal_);
-    if (!status.ok()) throw duckdb::PermissionException(status.message());
-    return duckdb::RebindQueryInfo::DO_NOT_REBIND;
-  }
-
-  // Registers the guard on `context` for the lifetime of the returned object.
-  class Scope {
-   public:
-    Scope(duckdb::ClientContext& context,
-          duckdb::shared_ptr<DirectExecutionAccessGuard> guard)
-        : context_(context) {
-      context_.registered_state->Insert(kStateName, std::move(guard));
-    }
-    ~Scope() { context_.registered_state->Remove(kStateName); }
-    Scope(const Scope&) = delete;
-    Scope& operator=(const Scope&) = delete;
-
-   private:
-    duckdb::ClientContext& context_;
-  };
-
- private:
-  std::weak_ptr<ClientSession> session_;
-  std::string handle_;
-  std::string logged_sql_;
-  std::string flight_method_;
-  bool is_internal_;
-};
-
 }  // namespace
+
+RunningStatement*& CurrentRunningStatement() {
+  thread_local RunningStatement* running = nullptr;
+  return running;
+}
+
+namespace {
+const std::string kNoText;
+const std::string kInternalMethod = "Internal";
+}  // namespace
+
+InternalStatementScope::InternalStatementScope()
+    : running_{RunningStatement::Phase::kInternal,
+               kNoText,
+               kNoText,
+               kInternalMethod,
+               /*is_internal=*/true,
+               arrow::Status::OK()},
+      scope_(running_) {}
+
+arrow::Status RequireStatementGuard(duckdb::Connection& connection) {
+  if (IsPreparedStatementGuardRegistered(*connection.context)) {
+    return arrow::Status::OK();
+  }
+  return arrow::Status::ExecutionError(
+      "Access denied: this session's statements cannot be checked against its access "
+      "rules. Open a new session.");
+}
+
+void CheckPlannedStatementAccess(const std::weak_ptr<ClientSession>& session_ref,
+                                 duckdb::PreparedStatementData& planned,
+                                 bool is_rebound) {
+  static const std::string kUnattributed = "Unattributed";
+  using Phase = RunningStatement::Phase;
+  auto* running = CurrentRunningStatement();
+  // With no RunningStatement on the thread, nothing says whose statement this
+  // is: it is held to the session's rules like a client's statement.
+  bool check = true;
+  if (running) {
+    switch (running->phase) {
+      case Phase::kPreparing:
+        // DuckDBStatement::Create checks the statement it prepares; a prepared
+        // statement it uses and DuckDB binds again (EXECUTE p) is checked here.
+        check = is_rebound;
+#if GIZMOSQL_DUCKDB_MAJOR_VERSION >= 2
+        // DuckDB 2.x prepares a statement by running PREPARE for it. Nothing
+        // else is expected to be planned meanwhile.
+        check =
+            check || planned.statement_type != duckdb::StatementType::PREPARE_STATEMENT;
+#endif
+        break;
+      case Phase::kExecutingPrepared:
+        // Running a prepared plan as it was checked plans its EXECUTE and
+        // nothing else. Anything else DuckDB plans now is a statement it has
+        // expanded the prepared one into, and a plan bound again is a new plan.
+        check = is_rebound ||
+                planned.statement_type != duckdb::StatementType::EXECUTE_STATEMENT;
+        break;
+      case Phase::kExecutingDirect:
+        // Every statement of the text, as DuckDB plans it.
+        break;
+      case Phase::kInternal:
+        // GizmoSQL's own SQL. It runs no client's prepared statement, so
+        // nothing is bound again here; if something is, it is checked.
+        check = is_rebound;
+        break;
+    }
+  }
+  if (!check) return;
+
+  auto session = session_ref.lock();
+  if (!session) {
+    throw duckdb::PermissionException("Access denied: the session has ended.");
+  }
+  auto properties = planned.properties;
+  if (IsPivotEnumHelper(planned)) {
+    // Its enum's source query still goes through the read checks below.
+    auto& modified = properties.modified_databases;
+    for (auto it = modified.begin(); it != modified.end();) {
+      it = compat::Str(it->first) == TEMP_CATALOG ? modified.erase(it) : std::next(it);
+    }
+  }
+  if (running && running->reads_own_temp_view) {
+    auto& read = properties.read_databases;
+    for (auto it = read.begin(); it != read.end();) {
+      it = compat::Str(it->first) == TEMP_CATALOG ? read.erase(it) : std::next(it);
+    }
+  }
+  // CheckStatementAccess records a refusal as a statement of its own. Under the
+  // handle of the statement being prepared that is its record; a statement
+  // that is being executed has one already, so the refusal gets a new handle.
+  // (One generator per thread: seeding one for every statement checked costs
+  // more than the check.)
+  thread_local boost::uuids::random_generator new_handle;
+  const std::string refusal_handle = running && running->phase == Phase::kPreparing
+                                         ? running->handle
+                                         : boost::uuids::to_string(new_handle());
+  auto status = CheckStatementAccess(session, std::move(properties), refusal_handle,
+                                     running ? running->logged_sql : kNoText,
+                                     running ? running->flight_method : kUnattributed,
+                                     running ? running->is_internal : false);
+  if (status.ok()) return;
+  if (running) running->refused = status;
+  throw duckdb::PermissionException(status.message());
+}
 
 arrow::Result<std::shared_ptr<DuckDBStatement>> DuckDBStatement::Create(
     const std::shared_ptr<ClientSession>& client_session, const std::string& handle,
@@ -1393,8 +1438,25 @@ arrow::Result<std::shared_ptr<DuckDBStatement>> DuckDBStatement::CreateImpl(
     }
   }
 
-  std::shared_ptr<duckdb::PreparedStatement> stmt =
-      client_session->connection->Get().Prepare(effective_sql);
+  ARROW_RETURN_NOT_OK(RequireStatementGuard(client_session->connection->Get()));
+  // Preparing EXECUTE p binds p again when DuckDB finds its plan out of date;
+  // the result is held to the session's access rules like any statement that
+  // was bound again (CheckPlannedStatementAccess, called by
+  // PreparedStatementGuard), and a refusal is this statement's refusal.
+  RunningStatement running{RunningStatement::Phase::kPreparing,
+                           handle,
+                           logged_sql,
+                           flight_method,
+                           is_internal,
+                           arrow::Status::OK()};
+  std::shared_ptr<duckdb::PreparedStatement> stmt;
+  {
+    RunningStatementScope running_scope(running);
+    stmt = client_session->connection->Get().Prepare(effective_sql);
+  }
+  if (!running.refused.ok()) {
+    return running.refused;
+  }
 
   if (!stmt->HasError()) {
     ARROW_RETURN_NOT_OK(CheckStatementAccess(client_session, stmt->GetStatementProperties(),
@@ -2349,6 +2411,32 @@ std::string RewriteGizmoSettings(const std::string& sql, const ClientSession& se
 
 }  // namespace
 
+namespace {
+// Whether every statement of `sql` is a query (a SELECT, or a PIVOT, which
+// DuckDB turns into a helper type plus a SELECT), judged from the parse tree
+// alone. Such text changes nothing when it runs, so it can be run to learn its
+// result schema before a client executes it; any other text must not be.
+bool HasOnlyQueries(const std::string& sql) {
+  try {
+    auto parser = compat::StandaloneParser();
+    parser.ParseQuery(sql);
+    if (parser.statements.empty()) return false;
+    for (const auto& statement : parser.statements) {
+      const duckdb::SQLStatement* last = statement.get();
+      if (last->type == duckdb::StatementType::MULTI_STATEMENT) {
+        const auto& parts = last->Cast<duckdb::MultiStatement>().statements;
+        if (parts.empty()) return false;
+        last = parts.back().get();
+      }
+      if (last->type != duckdb::StatementType::SELECT_STATEMENT) return false;
+    }
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+}  // namespace
+
 arrow::Status DuckDBStatement::HandleGizmoSQLSet() {
   ARROW_ASSIGN_OR_RAISE(auto session, GetSession());
 
@@ -2457,6 +2545,7 @@ DuckDBStatement::DuckDBStatement(const std::shared_ptr<ClientSession>& client_se
   log_queries_ = log_queries;
   logged_sql_ = redact_sql_for_logs(sql);
   use_direct_execution_ = true;
+  only_queries_ = HasOnlyQueries(sql);
   stmt_ = nullptr;
   log_level_ = log_level;
   is_internal_ = is_internal;
@@ -2605,9 +2694,11 @@ arrow::Result<int> DuckDBStatement::ExecuteImpl() {
     query_profile_mode_ = GetSessionOrServerCaptureProfile(session);
     auto& cfg = duckdb::ClientConfig::GetConfig(*client_context_);
     if (query_profile_mode_ == QueryProfileMode::kOff) {
-      cfg.enable_profiler = false;
+      // Only written when it changes something: another statement of this
+      // session can be running on the connection right now, reading these.
+      if (cfg.enable_profiler) cfg.enable_profiler = false;
 #if GIZMOSQL_DUCKDB_MAJOR_VERSION < 2
-      cfg.enable_detailed_profiling = false;
+      if (cfg.enable_detailed_profiling) cfg.enable_detailed_profiling = false;
 #endif
     } else {
       cfg.enable_profiler = true;
@@ -2816,8 +2907,11 @@ arrow::Result<int> DuckDBStatement::ExecuteImpl() {
         (void)telemetry_context_token;
 #endif
         if (use_direct_execution_) {
-          // The statement may have already been executed from the ComputeSchema() method - if so, just skip execution
-          if (query_result_ != nullptr) {
+          // The text was already run to learn its result schema
+          // (ComputeSchema()) and no execution has taken that result yet:
+          // this execution takes it. Every other execution runs the text.
+          if (query_result_ != nullptr && schema_run_pending_) {
+            schema_run_pending_ = false;
             if (log_queries_) {
               GIZMOSQL_LOGKV_SESSION_DYNAMIC_AT(
                   log_threshold, log_level,
@@ -2831,21 +2925,37 @@ arrow::Result<int> DuckDBStatement::ExecuteImpl() {
             }
             return 0;  // Success
           }
+          if (query_result_ != nullptr) {
+            // An earlier execution's result: this one produces its own, and
+            // its schema can differ (the columns of a PIVOT follow the data).
+            query_result_.reset();
+            std::lock_guard<std::mutex> schema_lock(schema_mutex_);
+            cached_schema_.reset();
+          }
           if (!bind_parameters.empty()) {
             session->SetActiveSqlHandle("");
             return arrow::Status::Invalid(
                 "Direct query execution does not support bind parameters");
           }
 
+          auto& connection = session->connection->Get();
+          auto guarded = RequireStatementGuard(connection);
+          if (!guarded.ok()) {
+            session->SetActiveSqlHandle("");
+            return guarded;
+          }
           duckdb::unique_ptr<duckdb::QueryResult> result;
           {
-            // DuckDB prepares each statement of the batch itself, so check
-            // every one of them as it is bound (see DirectExecutionAccessGuard).
-            auto& connection = session->connection->Get();
-            DirectExecutionAccessGuard::Scope access_guard(
-                *connection.context,
-                duckdb::make_shared_ptr<DirectExecutionAccessGuard>(
-                    session, statement_id_, logged_sql_, flight_method_, is_internal_));
+            // DuckDB plans each statement of the text itself; every one of them
+            // is checked as it is planned (CheckPlannedStatementAccess, called
+            // by the session's PreparedStatementGuard).
+            RunningStatement running{RunningStatement::Phase::kExecutingDirect,
+                                     statement_id_,
+                                     logged_sql_,
+                                     flight_method_,
+                                     is_internal_,
+                                     arrow::Status::OK()};
+            RunningStatementScope running_scope(running);
             result = connection.Query(sql_);
           }
 
@@ -2886,7 +2996,29 @@ arrow::Result<int> DuckDBStatement::ExecuteImpl() {
                 {"flight_method", flight_method_});
           }
 
-          query_result_ = compat::StatementResult::Execute(*stmt_, bind_parameters);
+          auto guarded = RequireStatementGuard(session->connection->Get());
+          if (!guarded.ok()) {
+            session->SetActiveSqlHandle("");
+            return guarded;
+          }
+          // If DuckDB binds the statement again before running it, or expands
+          // it into several statements now, what it plans is held to the
+          // session's access rules like a newly prepared statement
+          // (CheckPlannedStatementAccess, called by PreparedStatementGuard).
+          // A statement DuckDB 2.x kept as written has no plan that Create
+          // could have checked: every statement it turns into is checked.
+          RunningStatement running{compat::RunsAsWritten(*stmt_)
+                                       ? RunningStatement::Phase::kExecutingDirect
+                                       : RunningStatement::Phase::kExecutingPrepared,
+                                   statement_id_,
+                                   logged_sql_,
+                                   flight_method_,
+                                   is_internal_,
+                                   arrow::Status::OK()};
+          {
+            RunningStatementScope running_scope(running);
+            query_result_ = compat::StatementResult::Execute(*stmt_, bind_parameters);
+          }
 
           session->SetActiveSqlHandle("");
 
@@ -2897,6 +3029,10 @@ arrow::Result<int> DuckDBStatement::ExecuteImpl() {
                   {"kind", "sql"}, {"status", "failure"},
                   {"statement_id", statement_id_}, {"error", query_result_->GetError()},
                   {"sql", logged_sql_}, {"query_timeout", std::to_string(query_timeout)});
+            }
+            // Refused as re-bound: the status a fresh prepare would return.
+            if (!running.refused.ok()) {
+              return running.refused;
             }
             if (auto refusal = SensitivePathRefusal(query_result_->GetError())) {
               return *refusal;
@@ -3284,8 +3420,13 @@ arrow::Result<std::shared_ptr<arrow::Schema>> DuckDBStatement::ComputeSchema() {
   }
 
   if (use_direct_execution_) {
-    // For direct execution, we need to execute the query to get schema information
-    ARROW_RETURN_NOT_OK(Execute());
+    // The result schema of text DuckDB could not prepare is only known from
+    // running it. The execution that asked for the schema, or the next one,
+    // takes this result instead of running the text again.
+    if (!query_result_) {
+      ARROW_RETURN_NOT_OK(Execute());
+      schema_run_pending_ = true;
+    }
     auto client_properties = client_context_->GetClientProperties();
 
     ArrowSchema arrow_schema;

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.42.5] - 2026-12-01
+
 ### Added
 - **Edge channel `-adbc` images**: `gizmodata/gizmosql-edge:<version>-adbc` and
   `:<version>-slim-adbc`, plus `latest-adbc` and `latest-slim-adbc` (Docker Hub
@@ -16,6 +18,99 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   2.0's Quack protocol. Each architecture is smoke-tested before its tags are
   published. The v1.42.4 edge `-adbc` images were published from a temporary
   branch ahead of this change.
+
+### Fixed
+- **A statement on a DuckLake catalog no longer crashes the server when another
+  session changes that catalog between the statement's prepare and its
+  execution.** GizmoSQL prepares every statement in one transaction and runs it
+  in the next. DuckLake keeps the catalog objects a prepared plan points to
+  alive only while the transaction that bound it is open, and drops them when
+  any session commits a schema change (`CREATE TABLE`, `DROP TABLE`,
+  `CREATE OR REPLACE TABLE ... AS`, `ALTER TABLE ... ADD COLUMN`) or runs
+  `ducklake_expire_snapshots()`, while DuckDB still considers the plan current.
+  The statement then ran on freed memory
+  ([duckdb/duckdb#28326](https://github.com/duckdb/duckdb/issues/28326),
+  [duckdb/ducklake#1911](https://github.com/duckdb/ducklake/pull/1911), not yet
+  released):
+  - **Edge channel (DuckDB 2.0.1):** with several sessions writing to one catalog
+    in autocommit, the server died with `SIGSEGV` or `SIGBUS` (exit code 139 or
+    135, nothing in the log) within seconds.
+  - **Stable channel (DuckDB 1.5.6):** seen when a statement prepared earlier
+    ran inside an explicit transaction that began before the other session's
+    schema change, and after another session expired snapshots: the statement
+    failed with an error that made no sense (*"Column "id" does not exist"*),
+    an `INSERT` reported its row and the following `COMMIT` failed with
+    *"cannot commit - no transaction is active"*, a row prepared with SQL
+    `PREPARE` landed in another table, or the server crashed.
+
+  GizmoSQL now has DuckDB bind such a statement again inside the transaction that
+  runs it, so it never uses a plan from an earlier transaction. This covers
+  statements prepared through Flight SQL and statements prepared with SQL
+  (`PREPARE` / `EXECUTE`), on every channel.
+
+  What it costs: the bind and plan step runs once more per execution, without
+  parsing and without an additional query to the DuckLake metadata catalog.
+  For a small statement that is a fraction of a millisecond (a one-row prepared
+  `INSERT`: about 0.3 ms of 7.5 ms; a prepared point `SELECT`: not measurable).
+  It grows with the size of the statement text: a single `INSERT ... VALUES`
+  with 100 rows took 0.7 ms longer (8.7 to 9.4 ms), with 2,000 rows 12 ms
+  (54 to 66 ms) and with 20,000 rows 135 ms (562 to 697 ms), about 20 to 25%
+  for large multi-row statements (macOS arm64, local DuckLake). Statements that
+  are prepared and run inside one explicit transaction (`BEGIN` ... `COMMIT`)
+  are not bound again and cost what they did (the 20,000-row statement: 555 and
+  559 ms), and neither are statements that touch no DuckLake catalog.
+
+  Two things follow for a prepared statement on a DuckLake catalog that is kept
+  and run in later transactions: the names in it are resolved when it runs, and
+  if it would now read or write a catalog it did not use when it was prepared,
+  it is refused with *"This prepared statement now resolves to catalog ...
+  Prepare the statement again."* That happens after `USE other_catalog`, after
+  the session creates a temporary table with the name of a table the statement
+  names without a catalog (the error then names the catalog `temp`),
+  and after a view the statement reads is replaced by one that reads another
+  catalog. Preparing the statement again, or qualifying its table names, runs
+  it ([DuckLake troubleshooting](docs/ducklake.md#troubleshooting)).
+- **Prepared statements no longer change data when they are prepared.** SQL
+  text that DuckDB cannot prepare as one statement (text with several
+  statements; on the stable and LTS channels, an `INSERT` or `CREATE TABLE AS`
+  fed by a `PIVOT`) ran once while the client prepared it and never again: a
+  prepared `INSERT` or `CREATE TABLE AS` wrote when it was prepared, and
+  executing the handle reported success and did nothing. Preparing such text
+  no longer runs it, and each execution does. What a client sees at
+  prepare time:
+  - text made of queries only (`SELECT 1; SELECT 2`, a `PIVOT`) still reports
+    its result schema, which GizmoSQL learns by running it (a query changes
+    nothing); the first execution returns that result, later ones run it again;
+  - text that changes data reports no result schema when it is prepared. A
+    client that decides from the prepare-time schema whether a statement
+    returns rows treats it as an update.
+
+### Changed
+- **Bulk ingestion follows the same per-statement rules as SQL.** The
+  statements a bulk ingestion (Flight SQL ingest, `adbc_ingest`) runs for a
+  request go through the same per-statement checks, with the same errors, as
+  those statements sent as SQL. The same applies to each statement of a
+  multi-statement batch, to the statements DuckDB expands one statement into
+  when it runs (a `PIVOT` whose columns come from the data), and to a prepared
+  statement that DuckDB binds again before running it.
+- **Edge channel (DuckDB 2.x) only: a session with the `readonly` role can no
+  longer create a temporary table by bulk ingestion**, matching SQL on the edge
+  channel, where `CREATE TEMP TABLE` is refused for `readonly`. The stable and
+  LTS channels are unchanged.
+- On the edge channel, the result of a statement that DuckDB expands into
+  several is computed completely before its first rows are returned, as it
+  already was on the stable and LTS channels.
+
+### Known issues
+- **JDBC: a prepared statement made of several statements that are not all
+  queries** (for example `INSERT ...; SELECT ...`) reports no result columns
+  when it is prepared, so the JDBC driver treats it as an update and returns
+  an update count instead of the `SELECT`'s rows. Send the `SELECT` as its own
+  statement. (Before this release the `INSERT` ran when the statement was
+  prepared, and executing it a second time returned nothing.)
+- **`INSERT ... PIVOT` without an `IN` list reports 0 affected rows.** DuckDB
+  expands it into several statements and returns the result of the last one;
+  the rows are written correctly.
 
 ## [1.42.4] - 2026-11-25
 

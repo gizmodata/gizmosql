@@ -257,6 +257,39 @@ inline std::string QuoteDottedSettingName(const std::string& sql) {
 
 // ---- streaming statement results -----------------------------------------
 
+// Whether DuckDB submits `statement` as it was written each time it runs,
+// instead of running a plan it prepared. DuckDB 2.x does that for a statement
+// it expands into several (a PIVOT whose columns come from the data, inside
+// CREATE TABLE AS or INSERT, for one): preparing it plans none of them. DuckDB
+// 1.x refuses to prepare such a statement ("Cannot prepare multiple statements
+// at once").
+inline bool RunsAsWritten(const duckdb::PreparedStatement& statement) {
+#if GIZMOSQL_DUCKDB_MAJOR_VERSION >= 2
+  // PreparedStatement::MetadataAvailable() is "planned, and every parameter
+  // bound"; a statement kept as written has no parameters to bind.
+  return !statement.HasError() && !statement.MetadataAvailable() &&
+         statement.GetStatementProperties().bound_all_parameters;
+#else
+  (void)statement;
+  return false;
+#endif
+}
+
+// Whether running `statement` makes DuckDB plan several statements one after
+// the other: a statement kept as written because it expands (the other kind
+// kept as written, SQL forwarded to a CONNECT-ed database, is one statement).
+inline bool ExpandsWhenRun(const duckdb::PreparedStatement& statement) {
+#if GIZMOSQL_DUCKDB_MAJOR_VERSION >= 2
+  if (!RunsAsWritten(statement)) return false;
+  const auto type = statement.GetStatementType();
+  return type == duckdb::StatementType::MULTI_STATEMENT ||
+         type == duckdb::StatementType::PRAGMA_STATEMENT;
+#else
+  (void)statement;
+  return false;
+#endif
+}
+
 // The result of a statement GizmoSQL runs and then hands to the client chunk by
 // chunk. It streams whenever DuckDB lets it, so a large SELECT is never fully
 // buffered in server memory.
@@ -341,7 +374,11 @@ class StatementResult {
     }
     std::lock_guard<std::mutex> stream_lock(result->state_->mutex);
     auto submitted = stmt.Submit(values);
-    if (submitted && !submitted->HasError() &&
+    // A statement that expands is not streamed: DuckDB plans the statements it
+    // expands into one after the other as the result is driven, and all of
+    // them have to be planned inside this call, on the caller's thread (see
+    // CheckPlannedStatementAccess).
+    if (submitted && !submitted->HasError() && !ExpandsWhenRun(stmt) &&
         duckdb::StreamsByDefault(stmt.GetStatementType(), *submitted,
                                  /*reads_to_the_end=*/false) &&
         submitted->HasBufferedData()) {

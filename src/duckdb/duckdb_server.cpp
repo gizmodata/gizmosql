@@ -18,6 +18,8 @@
 #include "duckdb_server.h"
 #include "duckdb_static_extensions.h"
 #include "duckdb_compat.h"
+#include "prepared_statement_guard.h"
+#include "statement_access_scope.h"
 
 #include <duckdb.hpp>
 
@@ -380,6 +382,7 @@ Result<std::vector<std::string>> ResolveCatalogNames(
     names.push_back(compat::Str(duckdb::DatabaseManager::GetDefaultDatabase(*conn.context)));
     return names;
   }
+  InternalStatementScope internal;
   auto stmt = conn.Prepare(
       "SELECT database_name FROM duckdb_databases() WHERE database_name LIKE ? "
       "ORDER BY database_name");
@@ -590,6 +593,7 @@ Result<ResolvedTableTarget> ResolveTableTarget(
   if (schema_name.has_value()) {
     target.schema = schema_name.value();
   } else {
+    InternalStatementScope internal;
     auto result = conn.Query("SELECT CURRENT_SCHEMA()");
     if (!result || result->HasError()) {
       return Status::Invalid("DuckDB metadata query failed: " + result->GetError());
@@ -1270,6 +1274,9 @@ class DuckDBFlightSqlServer::Impl {
 
       new_session->connection =
           std::make_shared<gizmosql::TrackedDuckDBConnection>(*db_instance_);
+      // What a prepared statement is held to each time it runs (see
+      // PreparedStatementGuard).
+      RegisterPreparedStatementGuard(new_session);
 #ifdef GIZMOSQL_ENTERPRISE
       // A token scoped by catalog_access rules may only reach remote storage under
       // its catalogs' data paths (see RemotePathScope). The statement layer fills
@@ -1902,7 +1909,14 @@ class DuckDBFlightSqlServer::Impl {
     // DuckDB/Arrow type conversion throws C++ exceptions; surface them as a
     // proper error rather than Flight's opaque "Unexpected error in RPC handling".
     try {
-      ARROW_ASSIGN_OR_RAISE(auto dataset_schema, statement->GetSchema())
+      // Text that DuckDB could not prepare as one statement has no result
+      // schema until it has run. Preparing it runs it only when it is made of
+      // queries; anything else runs when the client executes it, each time,
+      // and reports no result schema here.
+      std::shared_ptr<arrow::Schema> dataset_schema = arrow::schema({});
+      if (!statement->RunsOnlyWhenExecuted()) {
+        ARROW_ASSIGN_OR_RAISE(dataset_schema, statement->GetSchema())
+      }
 
       std::shared_ptr<duckdb::PreparedStatement> stmt = statement->GetDuckDBStmt();
       arrow::FieldVector parameter_fields;
@@ -2402,7 +2416,29 @@ class DuckDBFlightSqlServer::Impl {
         {"session_id", client_session->session_id}, {"user", client_session->username},
         {"role", client_session->role}, {"query", redact_sql_for_logs(query)});
 
-    auto res = client_session->connection->ForStatement().Query(query);
+    // The statement is made from a client's request (the target of a bulk
+    // ingest): it is held to the session's access rules like a statement the
+    // client sent, as DuckDB plans it (CheckPlannedStatementAccess).
+    static const std::string kNoHandle;
+    static const std::string kIngest = "DoPutCommandStatementIngest";
+    auto& connection = client_session->connection->ForStatement();
+    ARROW_RETURN_NOT_OK(RequireStatementGuard(connection));
+    const std::string logged_query = redact_sql_for_logs(query);
+    RunningStatement running{RunningStatement::Phase::kExecutingDirect,
+                             kNoHandle,
+                             logged_query,
+                             kIngest,
+                             /*is_internal=*/false,
+                             arrow::Status::OK(),
+                             /*reads_own_temp_view=*/true};
+    duckdb::unique_ptr<duckdb::QueryResult> res;
+    {
+      RunningStatementScope running_scope(running);
+      res = connection.Query(query);
+    }
+    if (!running.refused.ok()) {
+      return running.refused;
+    }
     if (res->HasError()) {
       return Status::Invalid("Failed to run DuckDB query: " + query + ": " +
                              res->GetError());
@@ -2615,8 +2651,12 @@ class DuckDBFlightSqlServer::Impl {
     const std::string ingest_view =
         "__gizmosql_ingest_" +
         boost::algorithm::erase_all_copy(client_session->session_id, "-");
-    ARROW_RETURN_NOT_OK(ingest_stream.RegisterView(
-        client_session->connection->ForStatement(), ingest_view));
+    {
+      // The view is GizmoSQL's own way of handing DuckDB the stream.
+      InternalStatementScope internal;
+      ARROW_RETURN_NOT_OK(ingest_stream.RegisterView(
+          client_session->connection->ForStatement(), ingest_view));
+    }
     // The view holds raw pointers into ingest_stream: always drop it before
     // leaving this frame, whatever happens.
     struct ViewDropper {
@@ -2624,6 +2664,7 @@ class DuckDBFlightSqlServer::Impl {
       std::string name;
       ~ViewDropper() {
         try {
+          InternalStatementScope internal;
           conn.Query("DROP VIEW IF EXISTS " + QuoteIdent(name));
         } catch (...) {
         }

@@ -391,6 +391,45 @@ Verify the PostgreSQL user has permissions to create tables in the metadata data
 GRANT ALL PRIVILEGES ON DATABASE ducklake_catalog TO postgres;
 ```
 
+### "This prepared statement now resolves to catalog ..."
+
+A statement on a DuckLake catalog that runs in a later transaction than the one
+it was prepared in is bound again when it runs. GizmoSQL prepares a statement in
+one transaction and executes it in the next, so in autocommit that is every
+statement; a statement prepared and executed inside one explicit transaction
+(`BEGIN` ... `COMMIT`) keeps its plan. Binding again is what keeps the statement
+safe when another session changes the catalog in between: DuckLake only keeps
+the catalog objects of a prepared plan alive while the transaction that bound it
+is open.
+
+For a prepared statement you keep and run several times, this means the names
+in it are resolved each time it runs. If the statement would now read or write
+a catalog it did not use when you prepared it, GizmoSQL refuses to run it:
+
+```
+Binder Error: This prepared statement now resolves to catalog "other_catalog", which it did not use when it was prepared (the session's catalog or search path changed, or an object it names was replaced). Prepare the statement again.
+```
+
+This happens when:
+
+- the session's catalog or search path changed (`USE other_catalog`) and the
+  statement names a table without its catalog;
+- the session created a temporary table with the same name as a table the
+  statement names without its catalog (on the edge channel a temporary view
+  too). The error then names the catalog `temp`: DuckDB resolves an unqualified
+  name to a temporary object first;
+- a view the statement reads was replaced (`CREATE OR REPLACE VIEW`) by one that
+  also reads another catalog.
+
+Prepare the statement again, or qualify its table names
+(`my_ducklake.main.my_table`); a qualified name is not affected by the first two.
+
+Binding again costs a fraction of a millisecond for a small statement. For one
+large `INSERT ... VALUES` statement with thousands of rows it is noticeable
+(about 20 to 25% in our measurements), because the whole value list is bound
+twice. Send such a statement inside `BEGIN` ... `COMMIT`, where it is bound once,
+or load the rows with bulk ingestion.
+
 ## Additional Resources
 
 - [DuckLake Official Documentation](https://ducklake.select/docs/stable/) - Comprehensive guide to DuckLake features, storage options, and configuration
