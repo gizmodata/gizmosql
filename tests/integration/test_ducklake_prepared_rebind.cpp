@@ -592,6 +592,62 @@ TEST_F(DuckLakePreparedRebindFixture, RefusalSurvivesANestedExecute) {
   ASSERT_ARROW_OK(other.Update("DROP TABLE rebind_other.main.nested_t"));
 }
 
+// A statement whose re-bind fails (its table is gone) must fail by itself: the
+// session's next statement, which has nothing to do with it, runs. On DuckDB
+// 1.x the failing re-bind happens while the EXECUTE is being prepared, outside
+// any query.
+TEST_F(DuckLakePreparedRebindFixture, FailedRebindLeavesNothingForTheNextStatement) {
+  ASSERT_TRUE(IsServerReady()) << "Server not ready";
+  ASSERT_ARROW_OK_AND_ASSIGN(auto writer, Connect());
+  ASSERT_ARROW_OK_AND_ASSIGN(auto other, Connect());
+  EnsureLake(writer);
+
+  const std::string lake = kLake;
+  for (const std::string& sql : {
+           std::string("ATTACH IF NOT EXISTS ':memory:' AS rebind_other"),
+           "CREATE OR REPLACE TABLE " + lake + ".main.gone_t (i INTEGER)",
+           "CREATE OR REPLACE TABLE " + lake + ".main.gone_t2 (i INTEGER)",
+           std::string("CREATE OR REPLACE TABLE rebind_other.main.next_t (i INTEGER)"),
+           std::string("INSERT INTO rebind_other.main.next_t VALUES (1)"),
+           "PREPARE gone_p AS INSERT INTO " + lake + ".main.gone_t VALUES (1)",
+           "PREPARE gone_p2 AS INSERT INTO " + lake + ".main.gone_t2 VALUES (1)",
+       }) {
+    ASSERT_ARROW_OK(writer.Update(sql));
+  }
+
+  // Executed as a statement.
+  ASSERT_ARROW_OK(other.Update("DROP TABLE " + lake + ".main.gone_t"));
+  auto failed = writer.Update("EXECUTE gone_p");
+  ASSERT_FALSE(failed.ok());
+  EXPECT_NE(failed.ToString().find("gone_t"), std::string::npos) << failed.ToString();
+  ASSERT_ARROW_OK_AND_ASSIGN(auto next,
+                             writer.Int("SELECT count(*) FROM rebind_other.main.next_t"));
+  EXPECT_EQ(next, 1);
+
+  // Only prepared as a handle, never executed.
+  ASSERT_ARROW_OK(other.Update("DROP TABLE " + lake + ".main.gone_t2"));
+  auto handle = writer.client->Prepare(writer.options, "EXECUTE gone_p2");
+  if (handle.ok()) {
+    // DuckDB 2.x binds the EXECUTE when the handle runs.
+    ASSERT_FALSE((*handle)->ExecuteUpdate(writer.options).ok());
+    ASSERT_ARROW_OK((*handle)->Close(writer.options));
+  }
+  ASSERT_ARROW_OK_AND_ASSIGN(
+      auto next_handle,
+      writer.client->Prepare(writer.options,
+                             "INSERT INTO rebind_other.main.next_t VALUES (2)"));
+  ASSERT_ARROW_OK_AND_ASSIGN(auto inserted, next_handle->ExecuteUpdate(writer.options));
+  EXPECT_EQ(inserted, 1);
+  ASSERT_ARROW_OK(next_handle->Close(writer.options));
+
+  ASSERT_ARROW_OK_AND_ASSIGN(auto rows,
+                             other.Int("SELECT count(*) FROM rebind_other.main.next_t"));
+  EXPECT_EQ(rows, 2);
+  ASSERT_ARROW_OK(writer.Update("DEALLOCATE gone_p"));
+  ASSERT_ARROW_OK(writer.Update("DEALLOCATE gone_p2"));
+  ASSERT_ARROW_OK(other.Update("DROP TABLE rebind_other.main.next_t"));
+}
+
 // The shape that crashed in production: several sessions, each in autocommit,
 // creating, altering, loading and dropping their own tables in one DuckLake
 // catalog. Every statement is prepared and then executed in a later

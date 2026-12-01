@@ -132,7 +132,9 @@ class PreparedStatementGuard : public duckdb::ClientContextState {
       }
 #else
       // 1.x plans the statement itself, when it is prepared and again when it
-      // is re-bound; the re-bind follows directly on the question about it.
+      // is re-bound. Whatever was asked for while this statement was being
+      // bound belongs to it: nothing is left pending once a statement is
+      // planned, and a statement that fails to plan clears the list below.
       const bool is_rebound = !rebinds_.empty();
       const duckdb::PreparedStatementData* prepared =
           mode == duckdb::PreparedStatementMode::PREPARE_ONLY ? &planned : nullptr;
@@ -185,21 +187,28 @@ class PreparedStatementGuard : public duckdb::ClientContextState {
   }
 #endif
 
-  // Re-binds belong to the query they happen in, also when that query failed
-  // before they were looked at.
-  void QueryEnd(duckdb::ClientContext&) override {
-    std::lock_guard<std::mutex> guard(mutex_);
-    rebinds_.clear();
+  // Re-binds belong to the statement being bound when they were asked for. A
+  // statement that never gets as far as OnFinalizePrepare must not leave them
+  // for the next one, so they are forgotten when its planning fails (DuckDB
+  // 1.x prepares a statement outside any query, so QueryEnd alone would miss
+  // that), when its query ends, and when its transaction ends.
+  duckdb::RebindQueryInfo OnPlanningError(duckdb::ClientContext&, duckdb::SQLStatement&,
+                                          duckdb::ErrorData&) override {
+    ForgetRebinds();
+    return duckdb::RebindQueryInfo::DO_NOT_REBIND;
   }
+  void QueryEnd(duckdb::ClientContext&) override { ForgetRebinds(); }
 
   void TransactionBegin(duckdb::MetaTransaction&, duckdb::ClientContext&) override {
     ForgetTransaction();
   }
   void TransactionCommit(duckdb::MetaTransaction&, duckdb::ClientContext&) override {
     ForgetTransaction();
+    ForgetRebinds();
   }
   void TransactionRollback(duckdb::MetaTransaction&, duckdb::ClientContext&) override {
     ForgetTransaction();
+    ForgetRebinds();
   }
 
  private:
@@ -259,6 +268,11 @@ class PreparedStatementGuard : public duckdb::ClientContextState {
     }
   }
 
+  void ForgetRebinds() {
+    std::lock_guard<std::mutex> guard(mutex_);
+    rebinds_.clear();
+  }
+
   void ForgetTransaction() {
     std::lock_guard<std::mutex> guard(mutex_);
     bound_in_transaction_.clear();
@@ -271,7 +285,8 @@ class PreparedStatementGuard : public duckdb::ClientContextState {
   // Prepared statements bound since the open transaction began. Only compared
   // by address, never dereferenced.
   std::unordered_set<const duckdb::PreparedStatementData*> bound_in_transaction_;
-  // The re-binds of the running query that have not been looked at yet.
+  // The re-binds asked for while the current statement is being bound, until
+  // OnFinalizePrepare has looked at them.
   std::vector<Rebind> rebinds_;
 };
 

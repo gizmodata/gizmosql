@@ -402,17 +402,27 @@ safe when another session changes the catalog in between: DuckLake only keeps
 the catalog objects of a prepared plan alive while the transaction that bound it
 is open.
 
-For a prepared statement you keep and run several times, this means unqualified
-table names are resolved each time it runs. If a name would now resolve to a
-table in a different catalog than when you prepared the statement (for example
-after `USE other_catalog`), GizmoSQL refuses to run it:
+For a prepared statement you keep and run several times, this means the names
+in it are resolved each time it runs. If the statement would now read or write
+a catalog it did not use when you prepared it, GizmoSQL refuses to run it:
 
 ```
 Binder Error: This prepared statement now resolves to catalog "other_catalog", which it did not use when it was prepared (the session's catalog or search path changed, or an object it names was replaced). Prepare the statement again.
 ```
 
+This happens when:
+
+- the session's catalog or search path changed (`USE other_catalog`) and the
+  statement names a table without its catalog;
+- the session created a temporary table with the same name as a table the
+  statement names without its catalog (on the edge channel a temporary view
+  too). The error then names the catalog `temp`: DuckDB resolves an unqualified
+  name to a temporary object first;
+- a view the statement reads was replaced (`CREATE OR REPLACE VIEW`) by one that
+  also reads another catalog.
+
 Prepare the statement again, or qualify its table names
-(`my_ducklake.main.my_table`).
+(`my_ducklake.main.my_table`); a qualified name is not affected by the first two.
 
 Binding again costs a fraction of a millisecond for a small statement. For one
 large `INSERT ... VALUES` statement with thousands of rows it is noticeable

@@ -23,7 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   situations (after a schema change in a catalog it uses, after a catalog
   switch, when a parameter arrives with another type). The statement as bound
   again is now checked against the session's access rules, the same rules and
-  the same error as for a newly prepared statement, on every channel.
+  the same error as for a newly prepared statement, on every channel. With
+  session instrumentation (Enterprise), a refusal is recorded in
+  `sql_statements` as a statement of its own.
 
 ### Fixed
 - **A statement on a DuckLake catalog no longer crashes the server when another
@@ -67,11 +69,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   559 ms), and neither are statements that touch no DuckLake catalog.
 
   Two things follow for a prepared statement on a DuckLake catalog that is kept
-  and run in later transactions: unqualified table names are resolved when it
-  runs, and if they would now resolve to a different catalog than when it was
-  prepared (after `USE other_catalog`), the statement is refused with *"This
-  prepared statement now resolves to catalog ... Prepare the statement
-  again."* ([DuckLake troubleshooting](docs/ducklake.md#troubleshooting)).
+  and run in later transactions: the names in it are resolved when it runs, and
+  if it would now read or write a catalog it did not use when it was prepared,
+  it is refused with *"This prepared statement now resolves to catalog ...
+  Prepare the statement again."* That happens after `USE other_catalog`, after
+  the session creates a temporary table with the name of a table the statement
+  names without a catalog (the error then names the catalog `temp`),
+  and after a view the statement reads is replaced by one that reads another
+  catalog. Preparing the statement again, or qualifying its table names, runs
+  it ([DuckLake troubleshooting](docs/ducklake.md#troubleshooting)).
 
 ## [1.42.4] - 2026-11-25
 

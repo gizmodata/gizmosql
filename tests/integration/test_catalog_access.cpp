@@ -1382,6 +1382,13 @@ void AdminExecute(int port, const std::string& username, const std::string& pass
   FlightSqlClient sql_client(std::move(client));
   ASSERT_ARROW_OK(ExecuteAndConsume(sql_client, call_options, sql));
 }
+
+// The server's part of a client-side error: gRPC appends its own context, with
+// a timestamp, after it.
+std::string ServerError(const arrow::Status& status) {
+  const auto text = status.ToString();
+  return text.substr(0, text.find(" gRPC client debug context"));
+}
 }  // namespace
 
 TEST_F(CatalogAccessServerFixture, MultiStatementBatchCannotBypassReadOnlyCatalogAccess) {
@@ -1645,9 +1652,97 @@ TEST_F(CatalogAccessServerFixture, ReboundStatementIsHeldToSessionRole) {
   ASSERT_FALSE(result.ok());
   EXPECT_NE(result.status().ToString().find("has a readonly session"), std::string::npos)
       << result.status().ToString();
+  EXPECT_EQ(result.status().code(), fresh.status().code());
+
+  // The same through SQL PREPARE and EXECUTE.
+  ASSERT_ARROW_OK(ExecuteAndConsume(*client, call_options,
+                                    "CREATE TEMP TABLE rebound_role (i INTEGER)"));
+  ASSERT_ARROW_OK(ExecuteAndConsume(
+      *client, call_options,
+      "PREPARE rebound_role_p AS INSERT INTO rebound_role VALUES ($1)"));
+  ASSERT_ARROW_OK(
+      ExecuteAndConsume(*client, call_options, "DROP TABLE temp.main.rebound_role"));
+  auto sql_result = client->Execute(call_options, "EXECUTE rebound_role_p(667::BIGINT)");
+  ASSERT_FALSE(sql_result.ok());
+  EXPECT_EQ(ServerError(sql_result.status()), ServerError(fresh.status()));
+
   EXPECT_EQ(AdminCountRows(GetPort(), GetUsername(), GetPassword(), "rebound_role"), 0);
 }
 #endif  // GIZMOSQL_DUCKDB_MAJOR_VERSION < 2
+
+// A refusal of a statement that was bound again is recorded like any refused
+// statement: one row of its own, with the statement's SQL and the reason.
+TEST_F(CatalogAccessServerFixture, RefusedReboundStatementIsRecorded) {
+  if (!HasInstrumentationLicense()) GTEST_SKIP() << "Requires licensed instrumentation";
+  ASSERT_TRUE(IsServerReady()) << "Server not ready";
+  ASSERT_ARROW_OK_AND_ASSIGN(auto location,
+                             arrow::flight::Location::ForGrpcTcp("localhost", GetPort()));
+  ASSERT_ARROW_OK_AND_ASSIGN(auto flight_client,
+                             arrow::flight::FlightClient::Connect(
+                                 location, arrow::flight::FlightClientOptions{}));
+  arrow::flight::FlightCallOptions call_options;
+  ASSERT_ARROW_OK_AND_ASSIGN(auto bearer, flight_client->AuthenticateBasicToken(
+                                              {}, GetUsername(), GetPassword()));
+  call_options.headers.push_back(bearer);
+  FlightSqlClient client(std::move(flight_client));
+
+  const auto recorded_refusals = [&](const std::string& sql_like,
+                                     const std::string& error_like) {
+    const std::string rows =
+        "_gizmosql_instr.sql_statements WHERE NOT prepare_success AND prepare_error "
+        "LIKE '" +
+        error_like + "' AND sql_text LIKE '" + sql_like + "'";
+    // The record is written behind the statement; wait for it, bounded.
+    int64_t count = 0;
+    for (int attempt = 0; attempt < 150 && count == 0; ++attempt) {
+      count = AdminCountRows(GetPort(), GetUsername(), GetPassword(), rows);
+      if (count == 0) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return count;
+  };
+
+  // A prepared handle, refused when it runs.
+  ASSERT_ARROW_OK(ExecuteAndConsume(client, call_options, "USE " + kDefaultCatalog));
+  ASSERT_ARROW_OK_AND_ASSIGN(
+      auto prepared,
+      client.Prepare(call_options, "CREATE TABLE rebound_recorded_a (i INTEGER)"));
+  ASSERT_ARROW_OK(
+      ExecuteAndConsume(client, call_options,
+                        "CREATE OR REPLACE TABLE rebound_recorded_marker (i INTEGER)"));
+  ASSERT_ARROW_OK(ExecuteAndConsume(client, call_options,
+                                    std::string("USE ") + gizmosql::kSystemCatalogName));
+  ASSERT_FALSE(prepared->ExecuteUpdate(call_options).ok());
+  EXPECT_EQ(recorded_refusals("CREATE TABLE rebound_recorded_a%", "%is read-only%"), 1);
+  ASSERT_ARROW_OK(ExecuteAndConsume(client, call_options, "USE " + kDefaultCatalog));
+  ASSERT_ARROW_OK(prepared->Close(call_options));
+  ASSERT_ARROW_OK(
+      ExecuteAndConsume(client, call_options, "DROP TABLE rebound_recorded_marker"));
+
+#if GIZMOSQL_DUCKDB_MAJOR_VERSION < 2
+  // SQL PREPARE and EXECUTE, refused while the EXECUTE is prepared (DuckDB 1.x
+  // binds it then; see ReboundStatementIsHeldToSessionRole for the statements).
+  AdminExecute(GetPort(), GetUsername(), GetPassword(),
+               "CREATE OR REPLACE TABLE rebound_recorded_role (i INTEGER)");
+  std::string token = CreateTestJWT("rebound_recorded_user", "readonly");
+  auto readonly_options = GetCallOptionsWithToken(token);
+  ASSERT_ARROW_OK_AND_ASSIGN(auto readonly_client, CreateClientWithToken(token));
+  for (const std::string sql :
+       {"USE " + kDefaultCatalog,
+        std::string("CREATE TEMP TABLE rebound_recorded_role (i INTEGER)"),
+        std::string("PREPARE rebound_recorded_p AS INSERT INTO rebound_recorded_role "
+                    "VALUES ($1)"),
+        std::string("DROP TABLE temp.main.rebound_recorded_role")}) {
+    ASSERT_ARROW_OK(ExecuteAndConsume(*readonly_client, readonly_options, sql));
+  }
+  ASSERT_FALSE(
+      readonly_client->Execute(readonly_options, "EXECUTE rebound_recorded_p(1::BIGINT)")
+          .ok());
+  EXPECT_EQ(recorded_refusals("EXECUTE rebound_recorded_p%", "%readonly session%"), 1);
+  EXPECT_EQ(
+      AdminCountRows(GetPort(), GetUsername(), GetPassword(), "rebound_recorded_role"),
+      0);
+#endif  // GIZMOSQL_DUCKDB_MAJOR_VERSION < 2
+}
 
 TEST_F(CatalogAccessServerFixture, ReboundStatementIsHeldToCatalogAccessRules) {
   SKIP_WITHOUT_LICENSE();  // Token-based catalog permissions require enterprise license
