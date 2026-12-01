@@ -179,9 +179,10 @@ if [ ! -f "${OPENSSL_STAMP}" ] || [ ! -f "${OPENSSL_INSTALL}/lib/libssl.a" ] || 
 
     if [ ! -f "${OPENSSL_TARBALL}" ]; then
         echo "Downloading OpenSSL ${OPENSSL_VERSION}..."
-        curl -fSL --retry 3 \
-            -o "${OPENSSL_TARBALL}" \
-            "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
+        # Retries with backoff and checks the SHA256 (a mismatch is not retried).
+        bash "${REPO_ROOT}/scripts/download_with_retry.sh" \
+            "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" \
+            "${OPENSSL_TARBALL}" "${OPENSSL_SHA256}"
     fi
 
     actual_sha=$(shasum -a 256 "${OPENSSL_TARBALL}" | awk '{print $1}')

@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.25)
 project(gizmosql)
 
+# Every network download in the configure (FetchContent archives and the
+# third-party superbuilds below) retries with exponential backoff.
+include(${CMAKE_SOURCE_DIR}/cmake/RetryDownload.cmake)
+
 # Use Boost's own CMake config instead of the removed FindBoost module
 cmake_policy(SET CMP0167 NEW)
 
@@ -448,9 +452,9 @@ if(NOT ARROW_SB_SKIP)
             WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/arrow"
             COMMAND_ERROR_IS_FATAL ANY
     )
-    execute_process(COMMAND "${CMAKE_COMMAND}" --build .
+    gizmosql_execute_with_download_retry(DESCRIPTION "Arrow superbuild"
+            COMMAND "${CMAKE_COMMAND}" --build .
             WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/arrow"
-            COMMAND_ERROR_IS_FATAL ANY
     )
     # Arrow 23 doesn't build grpc++_reflection by default, but we need it for gRPC server reflection
     execute_process(COMMAND "${CMAKE_COMMAND}" --build . --target grpc++_reflection
@@ -501,9 +505,9 @@ execute_process(COMMAND "${CMAKE_COMMAND}" -G "${CMAKE_GENERATOR}" . -DCMAKE_BUI
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/sqlite"
         COMMAND_ERROR_IS_FATAL ANY
 )
-execute_process(COMMAND "${CMAKE_COMMAND}" --build .
+gizmosql_execute_with_download_retry(DESCRIPTION "SQLite superbuild"
+        COMMAND "${CMAKE_COMMAND}" --build .
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/sqlite"
-        COMMAND_ERROR_IS_FATAL ANY
 )
 execute_process(COMMAND "${CMAKE_COMMAND}" --install .
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/sqlite"
@@ -531,9 +535,9 @@ if(NOT DUCKDB_SB_SKIP)
             WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/duckdb"
             COMMAND_ERROR_IS_FATAL ANY
     )
-    execute_process(COMMAND "${CMAKE_COMMAND}" --build .
+    gizmosql_execute_with_download_retry(DESCRIPTION "DuckDB superbuild"
+            COMMAND "${CMAKE_COMMAND}" --build .
             WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/duckdb"
-            COMMAND_ERROR_IS_FATAL ANY
     )
     gizmosql_superbuild_done(duckdb_project "${CMAKE_BINARY_DIR}/third_party/src/duckdb_project-stamp" "${DUCKDB_SB_HASH}")
 endif()
@@ -685,15 +689,10 @@ if(WITH_OPENTELEMETRY)
             message(FATAL_ERROR "OpenTelemetry configure failed:\nOutput: ${OTEL_CONFIG_OUTPUT}\nError: ${OTEL_CONFIG_ERROR}")
         endif()
 
-        execute_process(COMMAND "${CMAKE_COMMAND}" --build . -- -j4
+        gizmosql_execute_with_download_retry(DESCRIPTION "OpenTelemetry superbuild"
+                COMMAND "${CMAKE_COMMAND}" --build . -- -j4
                 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/opentelemetry"
-                RESULT_VARIABLE OTEL_BUILD_RESULT
-                OUTPUT_VARIABLE OTEL_BUILD_OUTPUT
-                ERROR_VARIABLE OTEL_BUILD_ERROR
         )
-        if(NOT OTEL_BUILD_RESULT EQUAL 0)
-            message(FATAL_ERROR "OpenTelemetry build failed:\nOutput: ${OTEL_BUILD_OUTPUT}\nError: ${OTEL_BUILD_ERROR}")
-        endif()
         gizmosql_superbuild_done(opentelemetry_project "${CMAKE_BINARY_DIR}/opentelemetry/third_party/src/opentelemetry_project-stamp" "${OTEL_SB_HASH}")
     endif()
 
@@ -716,9 +715,9 @@ if(NOT JWT_SB_SKIP)
             WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/jwt-cpp"
             COMMAND_ERROR_IS_FATAL ANY
     )
-    execute_process(COMMAND "${CMAKE_COMMAND}" --build .
+    gizmosql_execute_with_download_retry(DESCRIPTION "jwt-cpp superbuild"
+            COMMAND "${CMAKE_COMMAND}" --build .
             WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/jwt-cpp"
-            COMMAND_ERROR_IS_FATAL ANY
     )
     gizmosql_superbuild_done(jwt_cpp_project "${CMAKE_BINARY_DIR}/third_party/src/jwt_cpp_project-stamp" "${JWT_SB_HASH}")
 endif()
@@ -758,15 +757,10 @@ if(NOT HTTPLIB_SB_SKIP)
     if(NOT _httplib_configure_rc EQUAL 0)
         message(FATAL_ERROR "cpp-httplib configure failed (rc=${_httplib_configure_rc}):\n${_httplib_configure_output}")
     endif()
-    execute_process(COMMAND "${CMAKE_COMMAND}" --build .
+    gizmosql_execute_with_download_retry(DESCRIPTION "cpp-httplib superbuild"
+            COMMAND "${CMAKE_COMMAND}" --build .
             WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/cpp-httplib"
-            RESULT_VARIABLE _httplib_build_rc
-            OUTPUT_VARIABLE _httplib_build_output
-            ERROR_VARIABLE _httplib_build_output
     )
-    if(NOT _httplib_build_rc EQUAL 0)
-        message(FATAL_ERROR "cpp-httplib build failed (rc=${_httplib_build_rc}):\n${_httplib_build_output}")
-    endif()
     gizmosql_superbuild_done(httplib_project "${CMAKE_BINARY_DIR}/cpp-httplib/third_party/src/httplib_project-stamp" "${HTTPLIB_SB_HASH}")
 endif()
 
@@ -776,7 +770,11 @@ set(HTTPLIB_INCLUDE_DIR "${CMAKE_BINARY_DIR}/third_party/cpp-httplib/include")
 
 include(FetchContent)
 
-FetchContent_Declare(json URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz)
+# Downloaded with retries first; FetchContent then extracts the local file.
+gizmosql_download_file(NAME json
+        URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz
+        OUTPUT_VARIABLE GIZMOSQL_JSON_ARCHIVE)
+FetchContent_Declare(json URL "${GIZMOSQL_JSON_ARCHIVE}")
 FetchContent_MakeAvailable(json)
 
 # --------------------------------------------------
@@ -1055,9 +1053,9 @@ if(NOT REPLXX_SB_SKIP)
             WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/replxx"
             COMMAND_ERROR_IS_FATAL ANY
     )
-    execute_process(COMMAND "${CMAKE_COMMAND}" --build .
+    gizmosql_execute_with_download_retry(DESCRIPTION "replxx superbuild"
+            COMMAND "${CMAKE_COMMAND}" --build .
             WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/replxx"
-            COMMAND_ERROR_IS_FATAL ANY
     )
     gizmosql_superbuild_done(replxx_project "${CMAKE_BINARY_DIR}/third_party/src/replxx_project-stamp" "${REPLXX_SB_HASH}")
 endif()

@@ -15,7 +15,7 @@ ARG TARGETARCH
 RUN apt-get update \
  && apt-get install --no-install-recommends -y ca-certificates curl \
  && rm -rf /var/lib/apt/lists/*
-RUN curl --proto =https --proto-redir =https -fsSL https://dbc.columnar.tech/install.sh -o /tmp/install-dbc.sh \
+RUN curl --fail --location --show-error --no-progress-meter --retry 5 --retry-all-errors --retry-max-time 120 --proto =https --proto-redir =https https://dbc.columnar.tech/install.sh -o /tmp/install-dbc.sh \
  && sh /tmp/install-dbc.sh --version "${DBC_VERSION}" \
  && for driver in bigquery databricks exasol flightsql mssql mysql postgresql redshift snowflake trino; do \
       /root/.local/bin/dbc install --level system "$driver"; \

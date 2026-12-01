@@ -116,6 +116,22 @@ jobs:
       - run: python scripts/check_quality.py lint
       - run: python -m unittest discover -s tests/quality
 
+  download-retry-tests:
+    # cmake/RetryDownload.cmake and scripts/download_with_retry.sh against a
+    # local server that fails the first N requests (618/503), or all of them.
+    # A separate job so its ~2 minutes of backoff waits never delay the builds.
+    name: Download retry tests
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run the download retry tests
+        run: |
+          cmake --version
+          curl --version | sed -n 1p
+          bash tests/download_retry/run_tests.sh
+
   changes:
     name: Detect build input changes
     runs-on: ubuntu-latest
@@ -159,7 +175,7 @@ jobs:
               # Build source, tests, quality configuration, and dependency inputs.
               # Dependency changes also refresh caches for the next release tag.
               changed=$(git diff --name-only "$base" "$AFTER")
-              pattern='^(src/|tests/|CMakeLists\.txt$|\.clang-tidy$|scripts/check_quality\.py$|scripts/quality-requirements\.txt$|third_party/|scripts/build_portable_linux\.sh$|\.github/workflows/ci\.yml$|ios/scripts/|ios/cmake/|ios/CMakeLists\.txt$)'
+              pattern='^(src/|tests/|CMakeLists\.txt$|\.clang-tidy$|scripts/check_quality\.py$|scripts/quality-requirements\.txt$|third_party/|cmake/|scripts/build_portable_linux\.sh$|scripts/download_with_retry\.sh$|\.github/workflows/ci\.yml$|ios/scripts/|ios/cmake/|ios/CMakeLists\.txt$)'
               hits=$(printf '%s\n' "$changed" | grep -E "$pattern" || true)
               pins=$(git diff -U0 "$base" "$AFTER" -- CMakeLists.txt | grep -E '^[+-]set\(DUCKDB_(STABLE|LTS|EDGE)_(VERSION|GIT_REF)' || true)
               if [[ -n "$hits" || -n "$pins" ]]; then
