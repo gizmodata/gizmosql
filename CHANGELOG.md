@@ -29,10 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - the statements that DuckDB expands one statement into when it runs (a
     `PIVOT` whose columns come from the data, for one).
 
-  With session instrumentation (Enterprise), a refusal is recorded in
-  `sql_statements` as a statement of its own. On the edge channel, the result
-  of a statement that DuckDB expands is now computed completely before its
-  first rows are returned, as it already was on the stable and LTS channels.
+  On the edge channel, the result of a statement that DuckDB expands is now
+  computed completely before its first rows are returned, as it already was on
+  the stable and LTS channels.
 
 ### Fixed
 - **A statement on a DuckLake catalog no longer crashes the server when another
