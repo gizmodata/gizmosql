@@ -2,6 +2,8 @@
 # CMakeLists.txt drives Arrow, DuckDB and the rest, so the retry wrapper is
 # tested against the output CMake and git really print.
 #   cmake -DWORK=<dir> -DKIND=url|git -DSOURCE=<url> [-DSHA256=<hex>] -P real_superbuild.cmake
+# Script mode sets no policies by default; use the build's own minimum.
+cmake_minimum_required(VERSION 3.25)
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/RetryDownload.cmake")
 
 if(KIND STREQUAL "git")

@@ -37,6 +37,10 @@
 #   repeated. Any other failure, and any hash mismatch, fails at once.
 
 include_guard(GLOBAL)
+# The functions below keep these policies wherever they are called from
+# (including `cmake -P` scripts, which set none).
+cmake_policy(PUSH)
+cmake_policy(VERSION 3.25)
 
 function(_gizmosql_download_setting name default out_var)
     if(DEFINED ${name} AND NOT "${${name}}" STREQUAL "")
@@ -259,3 +263,5 @@ function(gizmosql_execute_with_download_retry)
         set(attempt "${next_attempt}")
     endwhile()
 endfunction()
+
+cmake_policy(POP)

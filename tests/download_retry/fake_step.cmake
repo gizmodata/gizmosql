@@ -4,6 +4,8 @@
 #   clone     CMake's git clone script giving up
 #   hash      a downloaded archive with the wrong hash
 #   compile   an ordinary build failure
+# Script mode sets no policies by default; use the build's own minimum.
+cmake_minimum_required(VERSION 3.25)
 set(runs 0)
 if(EXISTS "${COUNTER}")
     file(READ "${COUNTER}" runs)
