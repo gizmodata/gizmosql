@@ -130,6 +130,10 @@ class DuckDBStatement {
   // direct path but stay lazy: their schema is fixed and computing it runs
   // nothing.
   bool IsDirectExecution() const { return use_direct_execution_ && !is_gizmosql_admin_; }
+  /// Direct execution of text that is not made of queries only: it changes
+  /// something when it runs, so it runs when a client executes it and at no
+  /// other time, and its result schema is not known before that.
+  bool RunsOnlyWhenExecuted() const { return IsDirectExecution() && !only_queries_; }
 
   // Serializes prepared bind/update/GetFlightInfo/DoGet operations on one
   // handle. Take it with AcquireExecutionLock(), never directly.
@@ -214,6 +218,12 @@ class DuckDBStatement {
   bool log_queries_;
   std::string logged_sql_;     // Redacted SQL safe for logging
   bool use_direct_execution_;  // Flag to indicate whether to use direct query execution
+  // Direct execution: every statement of the text is a query, so the text may
+  // be run to learn its result schema before a client executes it.
+  bool only_queries_ = false;
+  // Direct execution: query_result_ comes from a run made to learn the result
+  // schema, and no execution has taken it yet.
+  bool schema_run_pending_ = false;
   bool is_gizmosql_admin_ =
       false;  // Flag to indicate whether the statement is a GizmoSQL administrative command
   bool is_internal_ = false;  // Flag to indicate whether the statement is an internal query

@@ -18,6 +18,9 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <optional>
+#include <tuple>
+#include <utility>
 #include <algorithm>
 #include <atomic>
 #include <set>
@@ -1591,6 +1594,209 @@ TEST_F(CatalogAccessServerFixture, ExpandedStatementsAreChecked) {
 #endif
   AdminExecute(GetPort(), GetUsername(), GetPassword(), "DROP TABLE expanded_ok");
   AdminExecute(GetPort(), GetUsername(), GetPassword(), "DROP TABLE expanded_t");
+}
+
+namespace {
+using arrow::flight::sql::TableDefinitionOptions;
+using arrow::flight::sql::TableDefinitionOptionsTableExistsOption;
+using arrow::flight::sql::TableDefinitionOptionsTableNotExistOption;
+
+// Bulk-ingests three rows (i = 7, 8, 9) into `table`.
+arrow::Result<int64_t> IngestThreeRows(
+    FlightSqlClient& client, const arrow::flight::FlightCallOptions& call_options,
+    const std::string& table, const std::optional<std::string>& catalog,
+    TableDefinitionOptionsTableExistsOption if_exists) {
+  arrow::Int64Builder builder;
+  ARROW_RETURN_NOT_OK(builder.AppendValues({7, 8, 9}));
+  std::shared_ptr<arrow::Array> values;
+  ARROW_RETURN_NOT_OK(builder.Finish(&values));
+  auto batch = arrow::RecordBatch::Make(
+      arrow::schema({arrow::field("i", arrow::int64())}), 3, {values});
+  ARROW_ASSIGN_OR_RAISE(auto reader, arrow::RecordBatchReader::Make({batch}));
+  TableDefinitionOptions options;
+  options.if_not_exist = TableDefinitionOptionsTableNotExistOption::kCreate;
+  options.if_exists = if_exists;
+  return client.ExecuteIngest(call_options, reader, options, table, std::nullopt, catalog,
+                              /*temporary=*/false, arrow::flight::sql::no_transaction(),
+                              {});
+}
+}  // namespace
+
+// Bulk ingestion creates, replaces and fills tables for a client. It is held
+// to the session's access rules like the statements that would do the same.
+TEST_F(CatalogAccessServerFixture, BulkIngestIsHeldToSessionAccessRules) {
+  ASSERT_TRUE(IsServerReady()) << "Server not ready";
+  using Exists = TableDefinitionOptionsTableExistsOption;
+  for (const std::string sql :
+       {std::string("CREATE OR REPLACE TABLE ingest_append (i BIGINT)"),
+        std::string("INSERT INTO ingest_append VALUES (1)"),
+        std::string("CREATE OR REPLACE TABLE ingest_replace (i BIGINT)"),
+        std::string("INSERT INTO ingest_replace VALUES (42)"),
+        std::string("DROP TABLE IF EXISTS ingest_create")}) {
+    AdminExecute(GetPort(), GetUsername(), GetPassword(), sql);
+  }
+  const std::string readonly_token = CreateTestJWT("ingest_readonly_user", "readonly");
+  auto readonly_options = GetCallOptionsWithToken(readonly_token);
+  ASSERT_ARROW_OK_AND_ASSIGN(auto readonly, CreateClientWithToken(readonly_token));
+  const std::string admin_token = CreateTestJWT("ingest_admin_user", "admin");
+  auto admin_options = GetCallOptionsWithToken(admin_token);
+  ASSERT_ARROW_OK_AND_ASSIGN(auto admin, CreateClientWithToken(admin_token));
+
+  // A readonly session appends to, creates and replaces nothing.
+  for (const auto& [table, if_exists] :
+       {std::pair<std::string, Exists>{"ingest_append", Exists::kAppend},
+        {"ingest_create", Exists::kAppend},
+        {"ingest_replace", Exists::kReplace}}) {
+    auto refused =
+        IngestThreeRows(*readonly, readonly_options, table, std::nullopt, if_exists);
+    ASSERT_FALSE(refused.ok()) << table;
+    EXPECT_NE(refused.status().ToString().find("has a readonly session"),
+              std::string::npos)
+        << table << ": " << refused.status().ToString();
+  }
+  EXPECT_EQ(AdminCountRows(GetPort(), GetUsername(), GetPassword(), "ingest_append"), 1);
+  EXPECT_EQ(AdminCountRows(GetPort(), GetUsername(), GetPassword(),
+                           "ingest_replace WHERE i = 42"),
+            1);
+  EXPECT_EQ(AdminCountRows(GetPort(), GetUsername(), GetPassword(),
+                           "duckdb_tables() WHERE table_name = 'ingest_create'"),
+            0);
+
+  // The system catalog is read-only for everyone.
+  auto into_system =
+      IngestThreeRows(*admin, admin_options, "ingest_system",
+                      std::string(gizmosql::kSystemCatalogName), Exists::kAppend);
+  ASSERT_FALSE(into_system.ok());
+  EXPECT_NE(into_system.status().ToString().find("is read-only"), std::string::npos)
+      << into_system.status().ToString();
+  EXPECT_EQ(AdminCountRows(GetPort(), GetUsername(), GetPassword(),
+                           "duckdb_tables() WHERE table_name = 'ingest_system'"),
+            0);
+
+  // Positive twins: a session that may write does all three.
+  for (const auto& [table, if_exists, rows_after] :
+       {std::tuple<std::string, Exists, int64_t>{"ingest_append", Exists::kAppend, 4},
+        {"ingest_create", Exists::kAppend, 3},
+        {"ingest_replace", Exists::kReplace, 3}}) {
+    ASSERT_ARROW_OK_AND_ASSIGN(
+        auto ingested,
+        IngestThreeRows(*admin, admin_options, table, std::nullopt, if_exists));
+    EXPECT_EQ(ingested, 3) << table;
+    EXPECT_EQ(AdminCountRows(GetPort(), GetUsername(), GetPassword(), table), rows_after)
+        << table;
+  }
+  for (const std::string table : {"ingest_append", "ingest_create", "ingest_replace"}) {
+    AdminExecute(GetPort(), GetUsername(), GetPassword(), "DROP TABLE " + table);
+  }
+}
+
+TEST_F(CatalogAccessServerFixture, BulkIngestIsHeldToCatalogAccessRules) {
+  SKIP_WITHOUT_LICENSE();  // Token-based catalog permissions require enterprise license
+  ASSERT_TRUE(IsServerReady()) << "Server not ready";
+  using Exists = TableDefinitionOptionsTableExistsOption;
+  AdminExecute(GetPort(), GetUsername(), GetPassword(),
+               "CREATE OR REPLACE TABLE ingest_scoped (i BIGINT)");
+
+  // Read access to the catalog: nothing is ingested, created or replaced.
+  std::string read_only =
+      R"([{"catalog": ")" + kDefaultCatalog + R"(", "access": "read"}])";
+  std::string reader_token = CreateTestJWT("ingest_scoped_reader", "user", read_only);
+  auto reader_options = GetCallOptionsWithToken(reader_token);
+  ASSERT_ARROW_OK_AND_ASSIGN(auto reader, CreateClientWithToken(reader_token));
+  for (const auto& [table, if_exists] :
+       {std::pair<std::string, Exists>{"ingest_scoped", Exists::kAppend},
+        {"ingest_scoped_new", Exists::kAppend},
+        {"ingest_scoped", Exists::kReplace}}) {
+    auto refused =
+        IngestThreeRows(*reader, reader_options, table, std::nullopt, if_exists);
+    ASSERT_FALSE(refused.ok()) << table;
+    EXPECT_NE(refused.status().ToString().find("You do not have write access to catalog"),
+              std::string::npos)
+        << table << ": " << refused.status().ToString();
+  }
+  EXPECT_EQ(AdminCountRows(GetPort(), GetUsername(), GetPassword(), "ingest_scoped"), 0);
+  EXPECT_EQ(AdminCountRows(GetPort(), GetUsername(), GetPassword(),
+                           "duckdb_tables() WHERE table_name = 'ingest_scoped_new'"),
+            0);
+
+  // Positive twin: write access to the catalog, and to nothing else.
+  std::string read_write =
+      R"([{"catalog": ")" + kDefaultCatalog + R"(", "access": "write"}])";
+  std::string writer_token = CreateTestJWT("ingest_scoped_writer", "user", read_write);
+  auto writer_options = GetCallOptionsWithToken(writer_token);
+  ASSERT_ARROW_OK_AND_ASSIGN(auto writer, CreateClientWithToken(writer_token));
+  ASSERT_ARROW_OK_AND_ASSIGN(auto ingested,
+                             IngestThreeRows(*writer, writer_options, "ingest_scoped",
+                                             std::nullopt, Exists::kAppend));
+  EXPECT_EQ(ingested, 3);
+  EXPECT_EQ(AdminCountRows(GetPort(), GetUsername(), GetPassword(), "ingest_scoped"), 3);
+  AdminExecute(GetPort(), GetUsername(), GetPassword(), "DROP TABLE ingest_scoped");
+}
+
+// SQL that DuckDB cannot prepare as one statement (several statements; on
+// DuckDB 1.x also an INSERT fed by a PIVOT) can still be given to a client as a
+// prepared handle. Preparing it changes nothing, and each execution runs it.
+TEST_F(CatalogAccessServerFixture, PreparedTextRunsWhenExecutedAndNotBefore) {
+  ASSERT_TRUE(IsServerReady()) << "Server not ready";
+  ASSERT_ARROW_OK_AND_ASSIGN(auto location,
+                             arrow::flight::Location::ForGrpcTcp("localhost", GetPort()));
+  ASSERT_ARROW_OK_AND_ASSIGN(auto flight_client,
+                             arrow::flight::FlightClient::Connect(
+                                 location, arrow::flight::FlightClientOptions{}));
+  arrow::flight::FlightCallOptions call_options;
+  ASSERT_ARROW_OK_AND_ASSIGN(auto bearer, flight_client->AuthenticateBasicToken(
+                                              {}, GetUsername(), GetPassword()));
+  call_options.headers.push_back(bearer);
+  FlightSqlClient client(std::move(flight_client));
+
+  struct Case {
+    std::string table;
+    std::string sql;
+    int64_t rows_per_run;
+  };
+  const std::string pivot = "PIVOT (SELECT 'a' AS k, 1 AS v) ON k USING sum(v)";
+  for (const Case& test :
+       {Case{"prepared_text_pivot",
+             "INSERT INTO prepared_text_pivot SELECT a FROM (" + pivot + ")", 1},
+        Case{"prepared_text_two",
+             "INSERT INTO prepared_text_two VALUES (1); "
+             "INSERT INTO prepared_text_two VALUES (2)",
+             2},
+        // Control: a statement DuckDB prepares.
+        Case{"prepared_text_plain", "INSERT INTO prepared_text_plain VALUES (9)", 1}}) {
+    ASSERT_ARROW_OK(ExecuteAndConsume(
+        client, call_options, "CREATE OR REPLACE TABLE " + test.table + " (i BIGINT)"));
+    ASSERT_ARROW_OK_AND_ASSIGN(auto prepared, client.Prepare(call_options, test.sql));
+    EXPECT_EQ(AdminCountRows(GetPort(), GetUsername(), GetPassword(), test.table), 0)
+        << "after prepare: " << test.sql;
+    for (int64_t run = 1; run <= 3; ++run) {
+      ASSERT_ARROW_OK(prepared->ExecuteUpdate(call_options).status());
+      EXPECT_EQ(AdminCountRows(GetPort(), GetUsername(), GetPassword(), test.table),
+                run * test.rows_per_run)
+          << "after execute " << run << ": " << test.sql;
+    }
+    ASSERT_ARROW_OK(prepared->Close(call_options));
+    ASSERT_ARROW_OK(ExecuteAndConsume(client, call_options, "DROP TABLE " + test.table));
+  }
+
+  // Text made of queries only keeps its result schema at prepare time, and
+  // each execution returns its rows.
+  for (const std::string sql : {std::string("SELECT 1 AS first; SELECT 42 AS x"), pivot,
+                                // Control: a query DuckDB prepares.
+                                std::string("SELECT 42 AS x")}) {
+    ASSERT_ARROW_OK_AND_ASSIGN(auto prepared, client.Prepare(call_options, sql));
+    ASSERT_NE(prepared->dataset_schema(), nullptr) << sql;
+    EXPECT_EQ(prepared->dataset_schema()->num_fields(), 1) << sql;
+    for (int run = 0; run < 2; ++run) {
+      ASSERT_ARROW_OK_AND_ASSIGN(auto info, prepared->Execute(call_options));
+      ASSERT_ARROW_OK_AND_ASSIGN(auto reader,
+                                 client.DoGet(call_options, info->endpoints()[0].ticket));
+      ASSERT_ARROW_OK_AND_ASSIGN(auto table, reader->ToTable());
+      EXPECT_EQ(table->num_rows(), 1) << sql << ", run " << run;
+      EXPECT_EQ(table->num_columns(), 1) << sql << ", run " << run;
+    }
+    ASSERT_ARROW_OK(prepared->Close(call_options));
+  }
 }
 
 // PIVOT is also run through the direct-execution fallback (DuckDB expands it

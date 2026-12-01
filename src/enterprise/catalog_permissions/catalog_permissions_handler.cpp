@@ -12,6 +12,7 @@
 #include "gizmosql_logging.h"
 #include "sensitive_path_guard.h"
 #include "session_context.h"
+#include "statement_access_scope.h"
 #include "system_catalog.h"
 #include "enterprise/enterprise_features.h"
 #include "instrumentation/instrumentation_manager.h"
@@ -140,6 +141,7 @@ std::string QuoteLiteral(const std::string& value) {
 // ducklake_settings() is DuckLake 1.0; the catalog.options() table function
 // carries the same data_path row on the older extension the LTS channel loads.
 std::string DuckLakeDataPath(duckdb::Connection& connection, const std::string& catalog) {
+  gizmosql::ddb::InternalStatementScope internal;
   for (const auto& sql :
        {"SELECT data_path FROM ducklake_settings(" + QuoteLiteral(catalog) + ")",
         "SELECT value FROM \"" + boost::replace_all_copy(catalog, "\"", "\"\"") +
@@ -168,8 +170,12 @@ void RefreshRemotePathScope(
 
   std::vector<std::string> read_prefixes;
   std::vector<std::string> write_prefixes;
-  auto catalogs = connection.Query(
-      "SELECT database_name FROM duckdb_databases() WHERE type = 'ducklake'");
+  duckdb::unique_ptr<duckdb::QueryResult> catalogs;
+  {
+    gizmosql::ddb::InternalStatementScope internal;
+    catalogs = connection.Query(
+        "SELECT database_name FROM duckdb_databases() WHERE type = 'ducklake'");
+  }
   if (catalogs->HasError()) {
     scope->SetPrefixes({}, {});
     return;
@@ -396,7 +402,11 @@ std::vector<std::string> GetAllowedCatalogs(
   }
 
   // Query actual catalogs from DuckDB
-  auto result = connection.Query("SELECT database_name FROM duckdb_databases()");
+  duckdb::unique_ptr<duckdb::QueryResult> result;
+  {
+    gizmosql::ddb::InternalStatementScope internal;
+    result = connection.Query("SELECT database_name FROM duckdb_databases()");
+  }
   if (result->HasError()) {
     return {};
   }

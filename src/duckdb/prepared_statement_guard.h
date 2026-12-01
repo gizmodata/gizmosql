@@ -77,12 +77,20 @@
 //
 // DuckDBStatement::Create checks the statement it prepares. DuckDB also plans
 // statements Create never sees in that form: each statement of SQL text that
-// cannot be prepared as one statement, and the statements a prepared one
-// expands into when it runs. Every statement planned on the connection passes
+// cannot be prepared as one statement, the statements a prepared one expands
+// into when it runs, and the statements other code makes from a client's
+// request (bulk ingest). Every statement planned on the connection passes
 // through OnFinalizePrepare here, and CheckPlannedStatementAccess decides from
-// the client statement the calling thread is running whether it is one of
-// those. The guard is registered once, for the life of the session, so
-// several statements of one session in flight at once are each checked.
+// what the calling thread says it is running (statement_access_scope.h)
+// whether to check it; a statement nothing was said about is checked. The
+// guard is registered once, for the life of the session, so several requests
+// of one session in flight at once are each checked.
+//
+// DuckDB calls OnFinalizePrepare once per planning. When a registered state
+// answers ATTEMPT_TO_REBIND from OnFinalizePrepare or OnPlanningError, DuckDB
+// plans the statement a second time and does NOT call OnFinalizePrepare for
+// that plan. No state registered by GizmoSQL does (this one never asks there);
+// a state that starts to would let its second plan run unchecked.
 
 #include <duckdb.hpp>
 
@@ -296,7 +304,6 @@ class PreparedStatementGuard : public duckdb::ClientContextState {
   std::vector<Rebind> rebinds_;
 };
 
-// Registers the guard on a session's connection.
 // Whether a session's guard is registered on `context`. The access checks on
 // statements DuckDB plans by itself depend on it.
 inline bool IsPreparedStatementGuardRegistered(duckdb::ClientContext& context) {
@@ -304,6 +311,7 @@ inline bool IsPreparedStatementGuardRegistered(duckdb::ClientContext& context) {
              PreparedStatementGuard::kStateName) != nullptr;
 }
 
+// Registers the guard on a session's connection.
 inline void RegisterPreparedStatementGuard(
     const std::shared_ptr<ClientSession>& session) {
   session->connection->Get().context->registered_state->Insert(

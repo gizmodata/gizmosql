@@ -18,22 +18,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   branch ahead of this change.
 
 ### Security
-- **Every statement DuckDB plans for a session is checked like a newly prepared
-  one.** GizmoSQL checks a statement against the session's access rules when it
-  prepares it. Statements that DuckDB plans afterwards are now held to the same
-  rules, with the same error, on every channel:
+- **Statements DuckDB plans for a session after GizmoSQL's own check are held
+  to the same access rules.** GizmoSQL checks a statement against the session's
+  access rules when it prepares it. What DuckDB plans afterwards for a client's
+  request is now held to the same rules, with the same error, on every channel:
   - a prepared statement that DuckDB binds again before running it (after a
     schema change in a catalog it uses, after a catalog switch, when a parameter
     arrives with another type);
   - the statements of a multi-statement batch;
   - the statements that DuckDB expands one statement into when it runs (a
-    `PIVOT` whose columns come from the data, for one).
+    `PIVOT` whose columns come from the data, for one);
+  - the statements of a bulk ingestion (Flight SQL ingest, `adbc_ingest`).
 
   On the edge channel, the result of a statement that DuckDB expands is now
   computed completely before its first rows are returned, as it already was on
   the stable and LTS channels.
 
 ### Fixed
+- **A prepared statement that DuckDB cannot prepare as one statement runs when
+  it is executed, every time, and not when it is prepared.** SQL text with
+  several statements, and on the stable and LTS channels an `INSERT` or
+  `CREATE TABLE AS` fed by a `PIVOT`, ran once while the client prepared it and
+  never again: executing the handle reported success and did nothing. Preparing
+  such text no longer runs it, and each execution does. What a client sees at
+  prepare time:
+  - text made of queries only (`SELECT 1; SELECT 2`, a `PIVOT`) still reports
+    its result schema, which GizmoSQL learns by running it (a query changes
+    nothing); the first execution returns that result, later ones run it again;
+  - text that changes data reports no result schema when it is prepared. A
+    client that decides from the prepare-time schema whether a statement
+    returns rows treats it as an update.
+
+  Not changed: the affected-row count of an `INSERT` fed by a `PIVOT` is
+  still reported as 0 on every channel. On the stable channel DuckDB hands
+  back the result of the last statement it expands the `INSERT` into, a
+  `COMMIT`, and not that of the `INSERT`.
 - **A statement on a DuckLake catalog no longer crashes the server when another
   session changes that catalog between the statement's prepare and its
   execution.** GizmoSQL prepares every statement in one transaction and runs it
